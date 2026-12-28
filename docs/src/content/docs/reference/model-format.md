@@ -470,7 +470,7 @@ The placeholder marks where the filter goes. Rocky replaces it on every run:
  ───────────────────────────  ──────────────────────────────────────────────
  first run (no target yet)    TRUE                    → CREATE TABLE AS
  rocky run --full-refresh     TRUE                    → CREATE OR REPLACE
- every later run              (updated_at > (SELECT MAX(updated_at)
+ every later run              ("updated_at" > (SELECT MAX("updated_at")
                                  FROM <target>)
                                OR NOT EXISTS
                                  (SELECT 1 FROM <target>))

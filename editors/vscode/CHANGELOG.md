@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Drafting a contract from the Rocky AI actions also opens the matching data checks, with their notes, in a second editor (#3215). An older engine returns no checks, and only the contract opens.
+- **Rocky: Plan Pipeline (Dry Run)** shows breaking changes above the SQL: the verdict against `main`, the affected models and each change (#3294). The check covers the output schema, not changes in row values. With no baseline to compare with, or when the check fails, the view says "not checked" and still shows the SQL.
 
 ### Changed
 

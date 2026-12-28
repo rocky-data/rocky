@@ -3934,6 +3934,19 @@ pub struct RecordedTarget {
     pub table: String,
 }
 
+impl RecordedTarget {
+    /// The table as `catalog.schema.table`, without the parts the dialect
+    /// does not have.
+    pub fn full_name(&self) -> String {
+        [&self.catalog, &self.schema, &self.table]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+}
+
 /// Lenient reader for [`ModelExecution::output_version`]: any value that does
 /// not parse as an [`OutputVersion`] reads as `None` ("not recorded"). The
 /// v32 publish gate refuses `None`, so losing an unparseable one fails closed
@@ -6098,18 +6111,67 @@ impl StateStore {
         limit: usize,
         keep: impl Fn(&RunRecord) -> bool,
     ) -> Result<Vec<ModelExecution>, StateError> {
+        self.model_history_where(limit, keep, |m| m.model_name == model_name, |_, m| m)
+    }
+
+    /// [`Self::get_model_history`] with the id of the run that recorded each
+    /// execution: the same match, order and cap.
+    pub fn get_model_history_with_run_ids(
+        &self,
+        model_name: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, ModelExecution)>, StateError> {
+        self.model_history_where(
+            limit,
+            |_| true,
+            |m| m.model_name == model_name,
+            |run_id, m| (run_id.to_string(), m),
+        )
+    }
+
+    /// [`Self::get_model_history_matching`], matched on the Rocky model that
+    /// built each execution ([`ModelExecution::rocky_model_name`]) instead of
+    /// the recorded `model_name`, which holds the table name.
+    ///
+    /// Callers that know a model, not a table, need this one: with
+    /// `[target] table` set the two differ, and two models can write tables of
+    /// the same name in different schemas (#3290).
+    pub fn get_rocky_model_history_matching(
+        &self,
+        model_name: &str,
+        limit: usize,
+        keep: impl Fn(&RunRecord) -> bool,
+    ) -> Result<Vec<ModelExecution>, StateError> {
+        self.model_history_where(
+            limit,
+            keep,
+            |m| m.rocky_model_name() == model_name,
+            |_, m| m,
+        )
+    }
+
+    /// `project` receives the run id and each matching execution.
+    fn model_history_where<T>(
+        &self,
+        limit: usize,
+        keep: impl Fn(&RunRecord) -> bool,
+        matches: impl Fn(&ModelExecution) -> bool,
+        project: impl Fn(&str, ModelExecution) -> T,
+    ) -> Result<Vec<T>, StateError> {
         let per_run = self.scan_runs_newest_first(limit, usize::MAX, |run| {
             if !keep(&run) {
                 return None;
             }
-            let execs: Vec<ModelExecution> = run
+            let run_id = run.run_id;
+            let execs: Vec<T> = run
                 .models_executed
                 .into_iter()
-                .filter(|m| m.model_name == model_name)
+                .filter(|m| matches(m))
+                .map(|m| project(&run_id, m))
                 .collect();
             (!execs.is_empty()).then_some((execs.len(), execs))
         })?;
-        let mut history: Vec<ModelExecution> = per_run.into_iter().flatten().collect();
+        let mut history: Vec<T> = per_run.into_iter().flatten().collect();
         history.truncate(limit);
         Ok(history)
     }
@@ -14468,6 +14530,38 @@ mod tests {
 
     /// #2201: the scoped model history skips executions from runs the
     /// predicate rejects, inside the scan rather than after the cap.
+    /// #3290: two models can write tables of the same name in different
+    /// schemas, and `model_name` holds the table name. The model lookup must
+    /// not hand either one the other's execution.
+    #[test]
+    fn rocky_model_history_never_crosses_models_that_share_a_table_name() {
+        let (store, _dir) = temp_store();
+        let exec = |table: &str, model: &str, schema: &str| ModelExecution {
+            sql_hash: model.to_string(),
+            output_target: Some(RecordedTarget {
+                model: model.to_string(),
+                catalog: String::new(),
+                schema: schema.to_string(),
+                table: table.to_string(),
+            }),
+            ..model_execution(table)
+        };
+        store
+            .record_run(&minimal_run_record(
+                "r1",
+                vec![exec("events", "events", "a"), exec("events", "clicks", "b")],
+            ))
+            .unwrap();
+
+        for model in ["events", "clicks"] {
+            let history = store
+                .get_rocky_model_history_matching(model, 10, |_| true)
+                .unwrap();
+            let hashes: Vec<&str> = history.iter().map(|e| e.sql_hash.as_str()).collect();
+            assert_eq!(hashes, [model]);
+        }
+    }
+
     #[test]
     fn model_history_matching_filters_runs_before_the_cap() {
         let (store, _dir) = temp_store();
@@ -15510,6 +15604,70 @@ mod tests {
             due_at: None,
             wait_for_upstream_ms: None,
         }
+    }
+
+    /// The reader with run ids returns the executions of `get_model_history`:
+    /// same match, order and cap, each with the id of its own run.
+    #[test]
+    fn model_history_with_run_ids_equals_the_plain_reader() {
+        let (store, _dir) = temp_store();
+        let base = Utc::now();
+        for (i, run_id) in ["run-old", "run-new"].into_iter().enumerate() {
+            // `hourly` records two partitions per run.
+            let execs = ["hourly", "daily", "hourly"]
+                .into_iter()
+                .enumerate()
+                .map(|(j, name)| {
+                    let mut e = model_execution(name);
+                    e.duration_ms = (i * 10 + j) as u64;
+                    e
+                })
+                .collect();
+            let mut run = minimal_run_record(run_id, execs);
+            run.started_at = base + chrono::Duration::minutes(i as i64);
+            run.finished_at = run.started_at;
+            store.record_run(&run).unwrap();
+        }
+
+        for name in ["hourly", "daily", "never"] {
+            for limit in [0usize, 1, 3, 10] {
+                let plain = store.get_model_history(name, limit).unwrap();
+                let with_ids = store.get_model_history_with_run_ids(name, limit).unwrap();
+                let execs: Vec<_> = with_ids.iter().map(|(_, e)| e).collect();
+                assert_eq!(
+                    serde_json::to_string(&execs).unwrap(),
+                    serde_json::to_string(&plain).unwrap(),
+                    "{name} at limit {limit}"
+                );
+            }
+        }
+        let ids: Vec<(String, u64)> = store
+            .get_model_history_with_run_ids("hourly", 10)
+            .unwrap()
+            .into_iter()
+            .map(|(run_id, e)| (run_id, e.duration_ms))
+            .collect();
+        let expected = [
+            ("run-new", 10),
+            ("run-new", 12),
+            ("run-old", 0),
+            ("run-old", 2),
+        ]
+        .map(|(id, ms)| (id.to_string(), ms));
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn recorded_target_full_name_skips_an_absent_catalog() {
+        let mut target = RecordedTarget {
+            model: "m".to_string(),
+            catalog: "c".to_string(),
+            schema: "s".to_string(),
+            table: "t".to_string(),
+        };
+        assert_eq!(target.full_name(), "c.s.t");
+        target.catalog.clear();
+        assert_eq!(target.full_name(), "s.t");
     }
 
     /// The batch read returns exactly what one `get_model_history_matching`

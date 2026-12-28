@@ -113,7 +113,7 @@ pub fn generate_set_mask_sql(
 
     let fn_name = masking_function_name(strategy, env);
     Ok(Some(format!(
-        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN {column} SET MASK {catalog}.{schema}.{fn_name}"
+        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN `{column}` SET MASK {catalog}.{schema}.{fn_name}"
     )))
 }
 
@@ -132,7 +132,7 @@ pub fn generate_drop_mask_sql(
     validation::validate_identifier(table)?;
     validation::validate_identifier(column)?;
     Ok(format!(
-        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN {column} DROP MASK"
+        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN `{column}` DROP MASK"
     ))
 }
 
@@ -273,7 +273,7 @@ mod tests {
             .expect("Hash has SQL");
         assert_eq!(
             sql,
-            "ALTER TABLE cat.sch.users ALTER COLUMN email SET MASK cat.sch.rocky_mask_hash_prod"
+            "ALTER TABLE cat.sch.users ALTER COLUMN `email` SET MASK cat.sch.rocky_mask_hash_prod"
         );
     }
 
@@ -293,7 +293,7 @@ mod tests {
         let sql = generate_drop_mask_sql("cat", "sch", "users", "email").unwrap();
         assert_eq!(
             sql,
-            "ALTER TABLE cat.sch.users ALTER COLUMN email DROP MASK"
+            "ALTER TABLE cat.sch.users ALTER COLUMN `email` DROP MASK"
         );
     }
 

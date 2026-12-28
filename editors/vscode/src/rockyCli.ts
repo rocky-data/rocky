@@ -60,6 +60,9 @@ export interface RockyResult {
  * `kind` distinguishes the error origin:
  * - `"exit"` — the CLI exited with a non-zero code or the spawn failed.
  * - `"parse"` — `stdout` was not valid JSON; `stderr` is `""`.
+ *
+ * `cancelled` is `true` when the caller's abort signal stopped the process. A
+ * timeout sends the same SIGTERM, so the exit status cannot tell them apart.
  */
 export class RockyCliError extends Error {
   constructor(
@@ -69,6 +72,7 @@ export class RockyCliError extends Error {
     cause?: Error,
     public readonly stdout: string = "",
     public readonly kind: "exit" | "parse" = "exit",
+    public readonly cancelled: boolean = false,
   ) {
     super(message, cause ? { cause } : undefined);
     this.name = "RockyCliError";
@@ -129,6 +133,8 @@ export function runRocky(
               err.code ?? null,
               err,
               stdout ?? "",
+              "exit",
+              opts.signal?.aborted ?? false,
             ),
           );
           return;
@@ -212,6 +218,8 @@ function runRockyUnbounded(
             exitCode,
             err,
             stdout,
+            "exit",
+            opts.signal?.aborted ?? false,
           ),
         );
         return;

@@ -261,7 +261,11 @@ impl SqlDialect for {name_pascal}SqlDialect {{
                 for col in cols.iter() {{
                     rocky_sql::validation::validate_identifier(col).map_err(AdapterError::new)?;
                 }}
-                sql.push_str(&cols.join(", "));
+                let quoted: Vec<String> = cols
+                    .iter()
+                    .map(|c| self.bare_column_identifier(c))
+                    .collect();
+                sql.push_str(&quoted.join(", "));
             }}
         }}
         // All three fields are spliced raw into the CAST, so all three are
@@ -279,7 +283,7 @@ impl SqlDialect for {name_pascal}SqlDialect {{
                 ", CAST({{}} AS {{}}) AS {{}}",
                 mc.value(),
                 mc.data_type(),
-                mc.name()
+                self.metadata_column_ref(mc.name())
             ));
         }}
         Ok(sql)
@@ -298,7 +302,9 @@ impl SqlDialect for {name_pascal}SqlDialect {{
         let literal = last_watermark
             .map(|t| t.format("%Y-%m-%d %H:%M:%S%.f").to_string())
             .unwrap_or_else(|| "1970-01-01 00:00:00".to_string());
-        Ok(format!("WHERE {{timestamp_col}} > TIMESTAMP '{{literal}}'"))
+        rocky_sql::validation::validate_identifier(timestamp_col).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(timestamp_col);
+        Ok(format!("WHERE {{column}} > TIMESTAMP '{{literal}}'"))
     }}
 
     fn watermark_hold_back(
@@ -313,7 +319,9 @@ impl SqlDialect for {name_pascal}SqlDialect {{
         // the same column reference and literal as `watermark_where`. If
         // your literal is coarser than the column, round it DOWN here.
         let literal = format!("TIMESTAMP '{{}}'", held_max.format("%Y-%m-%d %H:%M:%S%.f"));
-        Ok(hold_back_predicate(timestamp_col, &literal, nulls))
+        rocky_sql::validation::validate_identifier(timestamp_col).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(timestamp_col);
+        Ok(hold_back_predicate(&column, &literal, nulls))
     }}
 
     fn describe_table_sql(&self, table_ref: &str) -> String {{

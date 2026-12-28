@@ -156,6 +156,13 @@ impl PgError {
         }
     }
 
+    /// Whether the server says a named column does not exist (`42703`
+    /// undefined_column).
+    #[must_use]
+    pub fn is_missing_column(&self) -> bool {
+        matches!(self, PgError::Query { sqlstate, .. } if sqlstate == "42703")
+    }
+
     /// Whether the error is an authentication / authorization failure.
     #[must_use]
     pub fn is_auth(&self) -> bool {
@@ -644,6 +651,13 @@ mod tests {
         assert!(q("42P01").is_missing_object());
         assert!(q("3F000").is_missing_object());
         assert!(!q("42703").is_missing_object());
+        assert!(q("42703").is_missing_column());
+        // Syntax error, ambiguous column, denied, lock and statement timeout.
+        for code in ["42601", "42702", "42501", "55P03", "57014", "42P01"] {
+            assert!(!q(code).is_missing_column(), "{code}");
+        }
+        assert!(!PgError::Timeout { secs: 1 }.is_missing_column());
+        assert!(!PgError::Transport("reset".into()).is_missing_column());
         assert!(
             PgError::NotFound {
                 schema: "s".into(),

@@ -42,9 +42,10 @@ use sqlparser::ast::{
 
 use crate::diagnostic::{Diagnostic, E029};
 use crate::group_by::{
-    Binding, Env, collect_bindings, immediate_subqueries, is_date_part, is_keyword_value, lower,
+    Binding, Env, collect_bindings, immediate_subqueries, is_date_part, is_keyword_value,
     query_output_names,
 };
+use crate::with_names::ColumnNames;
 
 /// Check every query scope in `sql` for ambiguous unqualified column names.
 ///
@@ -65,12 +66,13 @@ pub(crate) fn check_ambiguous_columns(
         return Vec::new();
     };
     let mut findings = Vec::new();
-    check_query(query, &Env::new(dialect), relation_columns, &mut findings);
+    let env = Env::new(dialect);
+    check_query(query, &env, relation_columns, &mut findings);
 
     let mut seen = HashSet::new();
     findings
         .into_iter()
-        .filter(|finding| seen.insert(finding.column.to_lowercase()))
+        .filter(|finding| seen.insert(env.names.key(&finding.column)))
         .map(|finding| finding.into_diagnostic(model_name))
         .collect()
 }
@@ -117,9 +119,15 @@ fn check_query(
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let columns = if cte.alias.columns.is_empty() {
-                query_output_names(&cte.query)
+                query_output_names(&cte.query, env.names)
             } else {
-                Some(cte.alias.columns.iter().map(|c| lower(&c.name)).collect())
+                Some(
+                    cte.alias
+                        .columns
+                        .iter()
+                        .map(|c| env.names.key(&c.name.value))
+                        .collect(),
+                )
             };
             if with.recursive {
                 env.ctes.insert(&cte.alias.name, columns.clone());
@@ -176,11 +184,11 @@ struct JoinShape {
     unmodelled: bool,
 }
 
-fn join_shape(from: &[TableWithJoins]) -> JoinShape {
-    fn walk(table: &TableWithJoins, shape: &mut JoinShape) {
-        walk_factor(&table.relation, shape);
+fn join_shape(from: &[TableWithJoins], names: ColumnNames) -> JoinShape {
+    fn walk(table: &TableWithJoins, fold: ColumnNames, shape: &mut JoinShape) {
+        walk_factor(&table.relation, fold, shape);
         for join in &table.joins {
-            walk_factor(&join.relation, shape);
+            walk_factor(&join.relation, fold, shape);
             let constraint = match &join.join_operator {
                 JoinOperator::Join(c)
                 | JoinOperator::Inner(c)
@@ -210,7 +218,7 @@ fn join_shape(from: &[TableWithJoins]) -> JoinShape {
                 Some(JoinConstraint::Using(names) | JoinConstraint::UsingAlias(names, _)) => {
                     for name in names {
                         if let Some(ident) = name.0.last().and_then(ast::ObjectNamePart::as_ident) {
-                            shape.using.insert(lower(ident));
+                            shape.using.insert(fold.key(&ident.value));
                         }
                     }
                 }
@@ -219,17 +227,17 @@ fn join_shape(from: &[TableWithJoins]) -> JoinShape {
             }
         }
     }
-    fn walk_factor(factor: &TableFactor, shape: &mut JoinShape) {
+    fn walk_factor(factor: &TableFactor, fold: ColumnNames, shape: &mut JoinShape) {
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
         {
-            walk(table_with_joins, shape);
+            walk(table_with_joins, fold, shape);
         }
     }
     let mut shape = JoinShape::default();
     for table in from {
-        walk(table, &mut shape);
+        walk(table, names, &mut shape);
     }
     shape
 }
@@ -250,7 +258,7 @@ fn check_select(
     if !select.lateral_views.is_empty() {
         return;
     }
-    let shape = join_shape(&select.from);
+    let shape = join_shape(&select.from, env.names);
     if shape.unmodelled {
         return;
     }
@@ -270,14 +278,14 @@ fn check_select(
     for item in &select.projection {
         match item {
             SelectItem::ExprWithAlias { alias, .. } => {
-                exempt.insert(lower(alias));
+                exempt.insert(env.names.key(&alias.value));
             }
             SelectItem::ExprWithAliases { aliases, .. } => {
-                exempt.extend(aliases.iter().map(lower));
+                exempt.extend(aliases.iter().map(|a| env.names.key(&a.value)));
             }
             SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
                 if let Some(last) = parts.last() {
-                    exempt.insert(lower(last));
+                    exempt.insert(env.names.key(&last.value));
                 }
             }
             _ => {}
@@ -329,7 +337,7 @@ fn check_select(
         return;
     }
     for column in names.found {
-        let key = column.to_lowercase();
+        let key = env.names.key(&column);
         if exempt.contains(&key) || is_date_part(&key) || is_keyword_value(&key) {
             continue;
         }

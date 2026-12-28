@@ -163,6 +163,18 @@ async fn describe_table_canonical_types_and_missing_table() {
         .unwrap_err();
     assert!(a.is_missing_object_error(&err), "{err}");
 
+    // Only an unknown column reads as one. A bare reserved word is a syntax
+    // error, which says nothing about the column.
+    for (column, missing) in [("\"Nope\"", true), ("nope", true), ("order", false)] {
+        let err = a
+            .execute_query(&format!(
+                "SELECT * FROM (SELECT 1 FROM {s}.orders WHERE ({column} IS NOT NULL)) q LIMIT 0"
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(a.is_missing_column_error(&err), missing, "{column}: {err}");
+    }
+
     let tables = a.list_tables("", s).await.unwrap();
     assert_eq!(tables, vec!["orders"]);
     assert_eq!(

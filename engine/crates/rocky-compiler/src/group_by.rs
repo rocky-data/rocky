@@ -63,6 +63,7 @@ use sqlparser::ast::{
 };
 
 use crate::diagnostic::{Diagnostic, E044, Severity, W044};
+use crate::with_names::ColumnNames;
 
 /// Turn every error-severity [`E044`] on a model for which `on_postgres`
 /// answers true into the warning [`W044`]. Returns how many it changed.
@@ -112,12 +113,19 @@ pub(crate) fn check_group_by(
         return Vec::new();
     };
     let mut findings = Vec::new();
-    check_query(query, &Env::new(dialect), relation_columns, &mut findings);
+    let env = Env::new(dialect);
+    check_query(query, &env, relation_columns, &mut findings);
 
     let mut seen = HashSet::new();
     findings
         .into_iter()
-        .filter(|finding| seen.insert((finding.global, finding.clause, finding.column_key())))
+        .filter(|finding| {
+            seen.insert((
+                finding.global,
+                finding.clause,
+                env.names.key(&finding.column),
+            ))
+        })
         .map(|finding| finding.into_diagnostic(model_name))
         .collect()
 }
@@ -129,12 +137,15 @@ pub(crate) fn check_group_by(
 #[derive(Clone)]
 pub(crate) struct Env {
     pub(crate) ctes: WithNames<Option<HashSet<String>>>,
+    /// How column and alias names compare.
+    pub(crate) names: ColumnNames,
 }
 
 impl Env {
     pub(crate) fn new(dialect: ParseDialect) -> Self {
         Self {
             ctes: WithNames::new(dialect.with_names),
+            names: ColumnNames::of(dialect.with_names),
         }
     }
 }
@@ -154,10 +165,6 @@ struct Finding {
 }
 
 impl Finding {
-    fn column_key(&self) -> String {
-        self.column.to_lowercase()
-    }
-
     fn into_diagnostic(self, model_name: &str) -> Diagnostic {
         let Finding {
             column,
@@ -194,8 +201,8 @@ impl Finding {
     }
 }
 
-pub(crate) fn lower(ident: &ast::Ident) -> String {
-    ident.value.to_lowercase()
+fn key(names: ColumnNames, ident: &ast::Ident) -> String {
+    names.key(&ident.value)
 }
 
 fn check_query(
@@ -208,9 +215,15 @@ fn check_query(
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let columns = if cte.alias.columns.is_empty() {
-                query_output_names(&cte.query)
+                query_output_names(&cte.query, env.names)
             } else {
-                Some(cte.alias.columns.iter().map(|c| lower(&c.name)).collect())
+                Some(
+                    cte.alias
+                        .columns
+                        .iter()
+                        .map(|c| key(env.names, &c.name))
+                        .collect(),
+                )
             };
             if with.recursive {
                 env.ctes.insert(&cte.alias.name, columns.clone());
@@ -286,8 +299,8 @@ fn check_select(
         return;
     }
 
-    let aliases = projection_aliases(select);
-    let Some(grouped) = grouped_names(select, group_exprs, &aliases) else {
+    let aliases = projection_aliases(select, env.names);
+    let Some(grouped) = grouped_names(select, group_exprs, &aliases, env.names) else {
         return;
     };
 
@@ -306,6 +319,7 @@ fn check_select(
         grouped: &grouped,
         aliases: &aliases,
         bindings: &bindings,
+        names: env.names,
         clause: "SELECT list",
         global: !has_group_by,
         findings,
@@ -334,15 +348,15 @@ fn check_select(
     }
 }
 
-fn projection_aliases(select: &Select) -> HashSet<String> {
+fn projection_aliases(select: &Select, fold: ColumnNames) -> HashSet<String> {
     let mut aliases = HashSet::new();
     for item in &select.projection {
         match item {
             SelectItem::ExprWithAlias { alias, .. } => {
-                aliases.insert(lower(alias));
+                aliases.insert(key(fold, alias));
             }
             SelectItem::ExprWithAliases { aliases: names, .. } => {
-                aliases.extend(names.iter().map(lower));
+                aliases.extend(names.iter().map(|name| key(fold, name)));
             }
             _ => {}
         }
@@ -359,6 +373,7 @@ fn grouped_names(
     select: &Select,
     group_exprs: &[Expr],
     aliases: &HashSet<String>,
+    names: ColumnNames,
 ) -> Option<HashSet<String>> {
     let mut grouped = HashSet::new();
     let mut keys: Vec<&Expr> = Vec::new();
@@ -378,24 +393,24 @@ fn grouped_names(
         }
     }
 
-    for key in keys {
-        if let Expr::Value(value) = key
+    for group_key in keys {
+        if let Expr::Value(value) = group_key
             && let ast::Value::Number(number, _) = &value.value
         {
             let position: usize = number.parse().ok()?;
             let item = select.projection.get(position.checked_sub(1)?)?;
             match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-                    collect_names(expr, &mut grouped);
+                    collect_names(expr, names, &mut grouped);
                 }
                 _ => return None,
             }
             if let SelectItem::ExprWithAlias { alias, .. } = item {
-                grouped.insert(lower(alias));
+                grouped.insert(key(names, alias));
             }
             continue;
         }
-        collect_names(key, &mut grouped);
+        collect_names(group_key, names, &mut grouped);
     }
 
     // `GROUP BY alias` groups by the aliased expression.
@@ -407,9 +422,9 @@ fn grouped_names(
     for alias in named_aliases {
         for item in &select.projection {
             if let SelectItem::ExprWithAlias { expr, alias: name } = item
-                && lower(name) == alias
+                && key(names, name) == alias
             {
-                collect_names(expr, &mut grouped);
+                collect_names(expr, names, &mut grouped);
             }
         }
     }
@@ -417,19 +432,19 @@ fn grouped_names(
 }
 
 /// Collect every identifier part in `expr`, at any depth.
-fn collect_names(expr: &Expr, into: &mut HashSet<String>) {
-    struct Names<'a>(&'a mut HashSet<String>);
+fn collect_names(expr: &Expr, names: ColumnNames, into: &mut HashSet<String>) {
+    struct Names<'a>(&'a mut HashSet<String>, ColumnNames);
     impl Visitor for Names<'_> {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
                 Expr::Identifier(ident) => {
-                    self.0.insert(lower(ident));
+                    self.0.insert(key(self.1, ident));
                 }
                 // Only the column part: a qualifier is not a grouped name.
                 Expr::CompoundIdentifier(parts) => {
                     if let Some(last) = parts.last() {
-                        self.0.insert(lower(last));
+                        self.0.insert(key(self.1, last));
                     }
                 }
                 _ => {}
@@ -437,40 +452,40 @@ fn collect_names(expr: &Expr, into: &mut HashSet<String>) {
             ControlFlow::Continue(())
         }
     }
-    let _ = expr.visit(&mut Names(into));
+    let _ = expr.visit(&mut Names(into, names));
 }
 
 /// The output names a query certainly produces. Partial knowledge is fine:
 /// the set is only ever used to prove that a name exists.
-pub(crate) fn query_output_names(query: &Query) -> Option<HashSet<String>> {
-    fn body_names(body: &SetExpr) -> Option<HashSet<String>> {
+pub(crate) fn query_output_names(query: &Query, fold: ColumnNames) -> Option<HashSet<String>> {
+    fn body_names(body: &SetExpr, fold: ColumnNames) -> Option<HashSet<String>> {
         match body {
             SetExpr::Select(select) => {
                 let mut names = HashSet::new();
                 for item in &select.projection {
                     match item {
                         SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
-                            names.insert(lower(ident));
+                            names.insert(key(fold, ident));
                         }
                         SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
                             if let Some(last) = parts.last() {
-                                names.insert(lower(last));
+                                names.insert(key(fold, last));
                             }
                         }
                         SelectItem::ExprWithAlias { alias, .. } => {
-                            names.insert(lower(alias));
+                            names.insert(key(fold, alias));
                         }
                         _ => {}
                     }
                 }
                 Some(names)
             }
-            SetExpr::Query(query) => query_output_names(query),
-            SetExpr::SetOperation { left, .. } => body_names(left),
+            SetExpr::Query(query) => query_output_names(query, fold),
+            SetExpr::SetOperation { left, .. } => body_names(left, fold),
             _ => None,
         }
     }
-    body_names(&query.body)
+    body_names(&query.body, fold)
 }
 
 pub(crate) fn collect_bindings(
@@ -488,7 +503,7 @@ pub(crate) fn collect_bindings(
                 .collect();
             if parts.len() != name.0.len() || parts.is_empty() {
                 bindings.push(Binding {
-                    name: alias.as_ref().map(|alias| lower(&alias.name)),
+                    name: alias.as_ref().map(|alias| key(env.names, &alias.name)),
                     columns: None,
                 });
                 return;
@@ -502,7 +517,13 @@ pub(crate) fn collect_bindings(
                 WithRead::NotACte
             };
             let columns = if let Some(alias) = alias.as_ref().filter(|a| !a.columns.is_empty()) {
-                Some(alias.columns.iter().map(|c| lower(&c.name)).collect())
+                Some(
+                    alias
+                        .columns
+                        .iter()
+                        .map(|c| key(env.names, &c.name))
+                        .collect(),
+                )
             } else {
                 match with_read {
                     WithRead::Cte(cte) => cte.clone(),
@@ -510,15 +531,15 @@ pub(crate) fn collect_bindings(
                     WithRead::NotACte => relation_columns(&parts.join(".")).map(|columns| {
                         columns
                             .into_iter()
-                            .map(|column| column.to_lowercase())
+                            .map(|column| env.names.key(&column))
                             .collect()
                     }),
                 }
             };
             let binding_name = alias
                 .as_ref()
-                .map(|alias| lower(&alias.name))
-                .or_else(|| parts.last().map(|part| part.to_lowercase()));
+                .map(|alias| key(env.names, &alias.name))
+                .or_else(|| parts.last().map(|part| env.names.key(part)));
             bindings.push(Binding {
                 name: binding_name,
                 columns,
@@ -528,11 +549,17 @@ pub(crate) fn collect_bindings(
             subquery, alias, ..
         } => {
             let columns = match alias.as_ref().filter(|a| !a.columns.is_empty()) {
-                Some(alias) => Some(alias.columns.iter().map(|c| lower(&c.name)).collect()),
-                None => query_output_names(subquery),
+                Some(alias) => Some(
+                    alias
+                        .columns
+                        .iter()
+                        .map(|c| key(env.names, &c.name))
+                        .collect(),
+                ),
+                None => query_output_names(subquery, env.names),
             };
             bindings.push(Binding {
-                name: alias.as_ref().map(|alias| lower(&alias.name)),
+                name: alias.as_ref().map(|alias| key(env.names, &alias.name)),
                 columns,
             });
         }
@@ -542,7 +569,7 @@ pub(crate) fn collect_bindings(
         } => {
             if alias.is_some() {
                 bindings.push(Binding {
-                    name: alias.as_ref().map(|alias| lower(&alias.name)),
+                    name: alias.as_ref().map(|alias| key(env.names, &alias.name)),
                     columns: None,
                 });
                 return;
@@ -564,7 +591,7 @@ pub(crate) fn collect_bindings(
                 _ => None,
             };
             bindings.push(Binding {
-                name: alias.map(|alias| lower(&alias.name)),
+                name: alias.map(|alias| key(env.names, &alias.name)),
                 columns: None,
             });
         }
@@ -642,6 +669,7 @@ struct Checker<'a> {
     grouped: &'a HashSet<String>,
     aliases: &'a HashSet<String>,
     bindings: &'a [Binding],
+    names: ColumnNames,
     clause: &'static str,
     global: bool,
     findings: &'a mut Vec<Finding>,
@@ -816,11 +844,15 @@ impl Checker<'_> {
         let Some(last) = parts.last() else {
             return;
         };
-        let column = lower(last);
-        if parts.iter().any(|part| self.grouped.contains(&lower(part))) {
+        let names = self.names;
+        let column = key(names, last);
+        if parts
+            .iter()
+            .any(|part| self.grouped.contains(&key(names, part)))
+        {
             return;
         }
-        let first = lower(&parts[0]);
+        let first = key(names, &parts[0]);
         if self.aliases.contains(&first) {
             return;
         }
@@ -839,7 +871,7 @@ impl Checker<'_> {
                     })
             }
             [qualifier, _] => {
-                let qualifier = lower(qualifier);
+                let qualifier = key(names, qualifier);
                 // `s.f` may be a field of a STRUCT column `s` rather than a
                 // qualified column; stay silent when both readings exist.
                 let struct_reading = self.bindings.iter().any(|binding| {

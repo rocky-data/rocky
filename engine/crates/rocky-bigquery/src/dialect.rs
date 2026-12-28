@@ -185,7 +185,7 @@ impl SqlDialect for BigQueryDialect {
                 "CAST({} AS {}) AS {}",
                 m.value(),
                 m.data_type(),
-                m.name()
+                self.metadata_column_ref(m.name())
             ));
         }
 
@@ -200,7 +200,7 @@ impl SqlDialect for BigQueryDialect {
         // BigQuery's `TIMESTAMP '...'` literal accepts the ISO 8601 form
         // with microsecond precision. The 1970-01-01 sentinel covers the
         // first-run case so the WHERE clause stays permissive.
-        let column = watermark_column(timestamp_col)?;
+        let column = self.bare_column_identifier(watermark_column(timestamp_col)?);
         Ok(format!(
             "WHERE {column} > {}",
             watermark_literal(last_watermark)
@@ -214,7 +214,7 @@ impl SqlDialect for BigQueryDialect {
         nulls: NullTimestamps,
     ) -> AdapterResult<String> {
         Ok(hold_back_predicate(
-            watermark_column(timestamp_col)?,
+            &self.bare_column_identifier(watermark_column(timestamp_col)?),
             &watermark_literal(Some(held_max)),
             nulls,
         ))
@@ -501,6 +501,7 @@ impl SqlDialect for BigQueryDialect {
     ) -> AdapterResult<String> {
         validation::validate_identifier(column).map_err(AdapterError::new)?;
         rocky_core::sql_gen::validate_sql_type(new_type).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(column);
         Ok(format!(
             "ALTER TABLE {table_ref} ALTER COLUMN {column} SET DATA TYPE {new_type}"
         ))
@@ -538,12 +539,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250' OR `_loaded_at` IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -737,7 +738,7 @@ mod tests {
         let d = BigQueryDialect;
         let meta = vec![MetadataColumn::new("_loaded_by", "STRING", "NULL").unwrap()];
         let sql = d.select_clause(&ColumnSelection::All, &meta).unwrap();
-        assert!(sql.contains("CAST(NULL AS STRING) AS _loaded_by"));
+        assert!(sql.contains("CAST(NULL AS STRING) AS `_loaded_by`"));
     }
 
     #[test]
@@ -746,7 +747,7 @@ mod tests {
         let sql = d.watermark_where("_fivetran_synced", None).unwrap();
         assert_eq!(
             sql,
-            "WHERE _fivetran_synced > TIMESTAMP '1970-01-01 00:00:00'"
+            "WHERE `_fivetran_synced` > TIMESTAMP '1970-01-01 00:00:00'"
         );
     }
 
@@ -759,7 +760,7 @@ mod tests {
         // Source-side semantics: literal substitution, no MAX subquery.
         assert_eq!(
             sql,
-            "WHERE _fivetran_synced > TIMESTAMP '2026-04-17 09:30:00'"
+            "WHERE `_fivetran_synced` > TIMESTAMP '2026-04-17 09:30:00'"
         );
     }
 
@@ -774,7 +775,7 @@ mod tests {
         // the row it was read from re-passes the next run's `>` filter.
         assert_eq!(
             sql,
-            "WHERE _loaded_at > TIMESTAMP '2026-09-15 10:00:00.250'"
+            "WHERE `_loaded_at` > TIMESTAMP '2026-09-15 10:00:00.250'"
         );
     }
 
@@ -915,7 +916,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             sql,
-            "ALTER TABLE `p`.`d`.`t` ALTER COLUMN score SET DATA TYPE NUMERIC"
+            "ALTER TABLE `p`.`d`.`t` ALTER COLUMN `score` SET DATA TYPE NUMERIC"
         );
     }
 

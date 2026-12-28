@@ -7,7 +7,7 @@
 
 use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
 use rocky_sql::lineage::calls_expanding_function;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,9 +30,10 @@ use crate::semantic::{ModelSchema, NamedRead, SemanticGraph};
 use crate::types::{
     DecimalOp, InferredType, RockyType, TypedColumn, arithmetic_result_type, common_supertype_of,
 };
+use crate::with_names::ColumnNames;
 use rocky_core::column_map::{CiKey, CiStr};
 use rocky_ir::dag::{self, DagNode};
-use rocky_sql::with_names::{NameRules, WithNames, WithRead};
+use rocky_sql::with_names::{NameRules, WithNames, WithRead, same_name};
 
 /// A reference location: which file and where in the source.
 #[derive(Debug, Clone)]
@@ -256,6 +257,47 @@ impl<'a> Relations<'a> {
         }
     }
 
+    /// The type of `column` when the relation `reader` reaches has several
+    /// columns that differ from it only in case (`N` and `n`) and they do not
+    /// agree. Which one the warehouse reads is not settled by the spelling:
+    /// DuckDB reads the first and stores the later one as `n_1` (#3278).
+    /// The answer keeps a type only when all of them have it, and is nullable
+    /// when any is. `None`: there is nothing to settle, as on a warehouse
+    /// that matches names as spelled.
+    pub(crate) fn case_twins(
+        &self,
+        reader: &str,
+        read: &str,
+        column: &str,
+        names: ColumnNames,
+    ) -> Option<(RockyType, bool)> {
+        if names == ColumnNames::AsSpelled {
+            return None;
+        }
+        let mut twins = self
+            .get(reader, read)?
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(column));
+        let first = twins.next()?;
+        let mut same_type = true;
+        let mut nullable = first.nullable;
+        let mut found = false;
+        for twin in twins {
+            found = true;
+            same_type &= twin.data_type == first.data_type;
+            nullable |= twin.nullable;
+        }
+        if !found || (same_type && nullable == first.nullable) {
+            return None;
+        }
+        let data_type = if same_type {
+            first.data_type.clone()
+        } else {
+            RockyType::Unknown
+        };
+        Some((data_type, nullable))
+    }
+
     /// The column `column` of what `reader`'s read spelled `read` reaches.
     pub(crate) fn column(&self, reader: &str, read: &str, column: &str) -> Option<&'a TypedColumn> {
         match self.reach(reader, read) {
@@ -324,6 +366,18 @@ pub(crate) struct TypeScope {
     inexact: HashSet<CiKey<'static>>,
     /// table → columns whose type is a guess, for qualified references.
     qualified_inexact: HashMap<CiKey<'static>, HashSet<CiKey<'static>>>,
+    /// Nullable bits of bare case twins (`day` beside `DAY`), by spelling.
+    /// Filled only where case counts ([`ColumnNames::AsSpelled`]). The maps
+    /// above fold the two into one unknown, nullable entry, which would call
+    /// a `NOT NULL` column nullable (#3271).
+    twins: HashMap<String, bool>,
+    /// [`Self::twins`], per table.
+    qualified_twins: HashMap<CiKey<'static>, HashMap<String, bool>>,
+    /// The relations whose names differ at most in case (`t1 AS "O" JOIN
+    /// t2 AS o`): how each binds, and the key of its own entry in the maps
+    /// above. The entry under the shared name merges them all, and is read
+    /// only when the warehouse's rules do not single one out (#3196).
+    shared: Vec<(ast::Ident, String)>,
     /// The warehouses the SQL runs on. A `CAST` target whose width differs
     /// between warehouses is typed from them (#2333).
     target: OperandTarget,
@@ -345,6 +399,9 @@ impl TypeScope {
             qualified: HashMap::new(),
             inexact: HashSet::new(),
             qualified_inexact: HashMap::new(),
+            twins: HashMap::new(),
+            qualified_twins: HashMap::new(),
+            shared: Vec::new(),
             target,
             plain_group_by: false,
         }
@@ -356,12 +413,24 @@ impl TypeScope {
         !self.inexact.contains(CiStr::new(name))
     }
 
+    /// The key of the relation `table` names in the per-table maps.
+    fn table_key<'a>(&'a self, table: &'a ast::Ident) -> &'a str {
+        if !self.shared.is_empty() {
+            let rules = self.target.parse_dialect().with_names;
+            let bindings = self.shared.iter().map(|(binding, _)| Some(binding));
+            if let Some(index) = one_named(rules, bindings, table) {
+                return &self.shared[index].1;
+            }
+        }
+        &table.value
+    }
+
     /// Whether the qualified column `table.col` has a type read from the
     /// SQL, not a guess.
-    fn is_exact_qualified(&self, table: &str, col: &str) -> bool {
+    fn is_exact_qualified(&self, table: &ast::Ident, col: &str) -> bool {
         !self
             .qualified_inexact
-            .get(CiStr::new(table))
+            .get(CiStr::new(self.table_key(table)))
             .is_some_and(|cols| cols.contains(CiStr::new(col)))
     }
 
@@ -373,7 +442,7 @@ impl TypeScope {
             Expr::Identifier(ident) => !self.columns.contains_key(CiStr::new(&ident.value)),
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => !self
                 .qualified
-                .get(CiStr::new(&parts[parts.len() - 2].value))
+                .get(CiStr::new(self.table_key(&parts[parts.len() - 2])))
                 .is_some_and(|cols| cols.contains_key(CiStr::new(&parts[parts.len() - 1].value))),
             Expr::Nested(inner) => self.is_unresolved_column(inner),
             _ => false,
@@ -381,13 +450,21 @@ impl TypeScope {
     }
 
     fn lookup(&self, name: &str) -> (RockyType, bool) {
+        if let Some(&nullable) = self.twins.get(name) {
+            return (RockyType::Unknown, nullable);
+        }
         self.columns
             .get(CiStr::new(name))
             .cloned()
             .unwrap_or((RockyType::Unknown, true))
     }
 
-    fn lookup_qualified(&self, table: &str, col: &str) -> (RockyType, bool) {
+    fn lookup_qualified(&self, table: &ast::Ident, col: &str) -> (RockyType, bool) {
+        let table = self.table_key(table);
+        let twins = self.qualified_twins.get(CiStr::new(table));
+        if let Some(&nullable) = twins.and_then(|t| t.get(col)) {
+            return (RockyType::Unknown, nullable);
+        }
         self.qualified
             .get(CiStr::new(table))
             .and_then(|m| m.get(CiStr::new(col)).cloned())
@@ -769,6 +846,7 @@ fn compute_model_typecheck(
 ) -> ModelTypecheckOutput {
     let target = dialects.for_model(model_name);
     let dialect = target.parse_dialect();
+    let names = ColumnNames::of(dialect.with_names);
     let model_start = Instant::now();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     // User-defined functions: installed for this model's inference only.
@@ -779,7 +857,16 @@ fn compute_model_typecheck(
     );
 
     // Extract references from this model's SQL if available.
-    let ref_map = if let Some(model) = model_by_name.get(model_name) {
+    // The `<name>` view over the latest version is skipped: its SQL is
+    // generated, and `file_path` is the version declaration (#3275).
+    let authored = model_by_name.get(model_name).filter(|m| {
+        !m.config
+            .governance
+            .version
+            .as_ref()
+            .is_some_and(rocky_core::model_governance::ModelVersionInfo::is_latest_alias)
+    });
+    let ref_map = if let Some(model) = authored {
         collect_references(
             &model.sql,
             &model.file_path.display().to_string(),
@@ -819,8 +906,9 @@ fn compute_model_typecheck(
                     ArgResolution::Unresolved
                 }
             };
-            let upstream_type = upstream_col
-                .map(|c| (c.data_type.clone(), c.nullable))
+            let upstream_type = relations
+                .case_twins(model_name, &edge.source.model, &edge.source.column, names)
+                .or_else(|| upstream_col.map(|c| (c.data_type.clone(), c.nullable)))
                 .unwrap_or((RockyType::Unknown, true));
 
             match &edge.transform {
@@ -909,22 +997,27 @@ fn compute_model_typecheck(
     // Lineage reads a real `n_1` by its name. In a relation with two columns
     // named `n`, DuckDB may give that name to the later `n` (#3247). Only
     // inference sees that, so it runs for a model that has such a name.
-    let real_rename = Cell::new(false);
+    let notes = InferNotes::default();
+    let has_rename_name = model_by_name
+        .get(model_name)
+        .is_some_and(|m| mentions_rename_suffix(&m.sql))
+        || typed_cols
+            .iter()
+            .any(|col| mentions_rename_suffix(&col.name));
     let mut inference = model_by_name
         .get(model_name)
         .filter(|model| {
             needs_inference
-                || mentions_rename_suffix(&model.sql)
-                || typed_cols
-                    .iter()
-                    .any(|col| mentions_rename_suffix(&col.name))
+                // Only inference sees a `USING` key with no one type (#3278).
+                || sql_mentions_merging_join(&model.sql)
+                || has_rename_name
         })
         .map(|model| {
-            infer_select_types_noting_renames(
+            infer_select_types_noting(
                 &model.sql,
                 &|name| relations.get(model_name, name),
                 target,
-                &real_rename,
+                &notes,
             )
             .ok()
         });
@@ -940,9 +1033,15 @@ fn compute_model_typecheck(
             }
         }
     }
-    let real_rename = real_rename.get() || output_names.has_real_rename();
+    // Inference stops at its first failure, so it may not have read the
+    // repeated name. A failed one cannot rule a rename out (#3277).
+    let unread_rename = has_rename_name && matches!(inference, Some(None));
+    let real_rename = unread_rename || notes.real_rename.get() || output_names.has_real_rename();
+    let untyped_keys = notes.untyped_keys.into_inner();
     let inference = inference.filter(|answer| {
-        real_rename || (needs_inference && (answer.is_some() || !sum_only_inference))
+        real_rename
+            || !untyped_keys.is_empty()
+            || (needs_inference && (answer.is_some() || !sum_only_inference))
     });
     // Lineage may have typed a column from another one.
     let lineage_is_unsure = renames_columns || real_rename;
@@ -1022,6 +1121,15 @@ fn compute_model_typecheck(
                 }
                 continue;
             };
+            // A `*` gives a `USING` key once. Lineage typed it from one
+            // side; the warehouse may give it the other side's type (#3278).
+            if inferred_col.data_type == RockyType::Unknown
+                && untyped_keys.contains(CiStr::new(&col.name))
+            {
+                col.data_type = RockyType::Unknown;
+                col.nullable |= inferred_col.nullable;
+                continue;
+            }
             // A `COALESCE` is NULL only when every argument is. Inference
             // reads each argument in the SQL relation scope (outer-join side
             // included), so its non-null answer holds whatever the result
@@ -1189,10 +1297,16 @@ fn compute_model_typecheck(
         let relation_columns = |name: &str| -> Option<Vec<String>> {
             let columns = if name.contains('.') {
                 relations.get(model_name, name).or_else(|| {
+                    // A key in another case is another table where names
+                    // match exactly (#3280).
                     relations
                         .typed
                         .iter()
-                        .find(|(key, _)| key.contains('.') && key.eq_ignore_ascii_case(name))
+                        .find(|(key, _)| {
+                            !model_schema.exact_names
+                                && key.contains('.')
+                                && key.eq_ignore_ascii_case(name)
+                        })
                         .map(|(_, columns)| columns.as_slice())
                 })
             } else if model_schema.named_read(name) != NamedRead::Unlisted
@@ -1370,7 +1484,7 @@ fn compute_model_typecheck(
         // unknown input. That guess must not refuse the model.
         if let rocky_core::models::StrategyConfig::TimeInterval { time_column, .. } =
             &model.config.strategy
-            && !nullability_is_proven(graph, relations, model_name, time_column)
+            && !nullability_is_proven(graph, relations, model_name, time_column, names)
         {
             time_interval_diagnostics.retain(|d| &*d.code != E022);
         }
@@ -1384,7 +1498,7 @@ fn compute_model_typecheck(
         diagnostics.extend(check_merge_key_nullability(
             model,
             &typed_cols,
-            |column| nullability_is_proven(graph, relations, model_name, column),
+            |column| nullability_is_proven(graph, relations, model_name, column, names),
             dialect,
         ));
         diagnostics.extend(crate::snapshot::check_snapshot_strategy(
@@ -2223,7 +2337,7 @@ fn check_incremental_strategy(
         && !typed_cols.is_empty()
         && !typed_cols
             .iter()
-            .any(|c| c.name.eq_ignore_ascii_case(watermark))
+            .any(|c| ColumnNames::of(dialect.with_names).same(&c.name, watermark))
     {
         diagnostics.push(
             Diagnostic::error(
@@ -2318,6 +2432,7 @@ fn check_incremental_strategy(
 fn is_listed_column_of_a_table(
     body: &SetExpr,
     watermark: &str,
+    names: ColumnNames,
     tables: &[rocky_sql::lineage::TableReference],
 ) -> bool {
     let SetExpr::Select(select) = body else {
@@ -2335,10 +2450,7 @@ fn is_listed_column_of_a_table(
         let [.., qualifier, column] = parts.as_slice() else {
             return false;
         };
-        alias
-            .unwrap_or(column)
-            .value
-            .eq_ignore_ascii_case(watermark)
+        names.same(&alias.unwrap_or(column).value, watermark)
             && tables.iter().any(|t| {
                 t.binding == rocky_sql::lineage::TableBinding::Physical
                     && t.alias
@@ -2346,7 +2458,7 @@ fn is_listed_column_of_a_table(
                         .is_some_and(|a| a.eq_ignore_ascii_case(&qualifier.value))
                     && t.column_list
                         .iter()
-                        .any(|listed| listed.eq_ignore_ascii_case(&column.value))
+                        .any(|listed| names.same(listed, &column.value))
             })
     })
 }
@@ -2431,10 +2543,11 @@ fn watermark_is_direct_passthrough(sql: &str, watermark: &str, dialect: ParseDia
     let Ok(lineage) = rocky_sql::lineage::extract_lineage_with(sql, dialect) else {
         return false;
     };
+    let names = ColumnNames::of(dialect.with_names);
     let mut edges = lineage
         .columns
         .iter()
-        .filter(|c| c.target_column.eq_ignore_ascii_case(watermark));
+        .filter(|c| names.same(&c.target_column, watermark));
     let (Some(edge), None) = (edges.next(), edges.next()) else {
         return false;
     };
@@ -2460,7 +2573,12 @@ fn watermark_is_direct_passthrough(sql: &str, watermark: &str, dialect: ParseDia
         // An unqualified column is unambiguous only with one relation.
         None => {
             matches!(lineage.source_tables.as_slice(), [only] if physical(&only))
-                || is_listed_column_of_a_table(&query.body, watermark, &lineage.source_tables)
+                || is_listed_column_of_a_table(
+                    &query.body,
+                    watermark,
+                    names,
+                    &lineage.source_tables,
+                )
         }
     }
 }
@@ -2804,6 +2922,7 @@ fn time_column_names(
         /// The grain a renaming term must keep the value inside, if any.
         grain: Option<rocky_ir::TimeGrain>,
         positional: Vec<Positional>,
+        fold: ColumnNames,
         /// The queries visited so far.
         queries: usize,
         /// For each open query or `SELECT`, innermost last: the queries with
@@ -2856,8 +2975,8 @@ fn time_column_names(
                             && self.renames(expr)
                         {
                             let mut terms = Vec::new();
-                            column_term_names(expr, &mut terms);
-                            self.links.push((vec![alias.value.to_lowercase()], terms));
+                            column_term_names(expr, self.fold, &mut terms);
+                            self.links.push((vec![self.fold.key(&alias.value)], terms));
                         }
                         let (SelectItem::UnnamedExpr(expr)
                         | SelectItem::ExprWithAlias { expr, .. }) = item
@@ -2870,7 +2989,7 @@ fn time_column_names(
                             && self.renames(expr)
                         {
                             let mut terms = Vec::new();
-                            column_term_names(expr, &mut terms);
+                            column_term_names(expr, self.fold, &mut terms);
                             self.positional.push(Positional {
                                 key: name.clone(),
                                 columns: terms,
@@ -2896,7 +3015,7 @@ fn time_column_names(
                     let names = if by_name {
                         &[]
                     } else if names.is_empty() {
-                        own = first_branch_output_names(body);
+                        own = first_branch_output_names(body, self.fold);
                         &own[..]
                     } else {
                         names
@@ -2939,9 +3058,9 @@ fn time_column_names(
                         };
                         if self.renames(expr) {
                             let mut names = Vec::new();
-                            column_term_names(expr, &mut names);
+                            column_term_names(expr, self.fold, &mut names);
                             self.links
-                                .push((vec![column.name.value.to_lowercase()], names));
+                                .push((vec![self.fold.key(&column.name.value)], names));
                         }
                     }
                 }
@@ -3036,8 +3155,8 @@ fn time_column_names(
                     right,
                 } if plain(left) && plain(right) => {
                     let (mut l, mut r) = (Vec::new(), Vec::new());
-                    column_term_names(left, &mut l);
-                    column_term_names(right, &mut r);
+                    column_term_names(left, self.fold, &mut l);
+                    column_term_names(right, self.fold, &mut r);
                     self.links.push((l.clone(), r.clone()));
                     self.links.push((r, l));
                 }
@@ -3054,8 +3173,8 @@ fn time_column_names(
                         && self.renames(inner)
                     {
                         let (mut outer, mut inner_names) = (Vec::new(), Vec::new());
-                        column_term_names(expr, &mut outer);
-                        column_term_names(inner, &mut inner_names);
+                        column_term_names(expr, self.fold, &mut outer);
+                        column_term_names(inner, self.fold, &mut inner_names);
                         self.links.push((outer, inner_names));
                     }
                 }
@@ -3069,6 +3188,7 @@ fn time_column_names(
         links: Vec::new(),
         grain,
         positional: Vec::new(),
+        fold: ColumnNames::of(rules),
         queries: 0,
         open: Vec::new(),
         ctes: WithNames::new(rules),
@@ -3088,7 +3208,7 @@ fn time_column_names(
     type Scope = Option<*const HashSet<usize>>;
     let mut reached: HashMap<String, HashSet<Scope>> = HashMap::new();
     let mut todo: Vec<(&str, Option<&HashSet<usize>>)> = Vec::new();
-    let time_column = time_column.to_lowercase();
+    let time_column = ColumnNames::of(rules).key(time_column);
     todo.push((&time_column, None));
     while let Some((name, scope)) = todo.pop() {
         let scopes = reached.entry(name.to_owned()).or_default();
@@ -3149,6 +3269,8 @@ struct CteScope<'c> {
     /// The CTEs visible here, matched as the target warehouse matches them
     /// (#3038): the bound of the rows each holds.
     ctes: WithNames<WindowBound>,
+    /// How column names compare.
+    fold: ColumnNames,
     /// When set, a placeholder comparison counts only when its column side
     /// names one of these lowercased columns ([`W024`]). `None` counts a
     /// comparison on any column ([`E024`]).
@@ -3205,7 +3327,7 @@ impl CteScope<'_> {
             None => true,
             Some(columns) => {
                 let mut names = Vec::new();
-                column_term_names(expr, &mut names);
+                column_term_names(expr, self.fold, &mut names);
                 names.iter().any(|name| columns.contains(name))
                     && self.grain.is_none_or(|grain| keeps_window(expr, grain))
             }
@@ -3240,6 +3362,7 @@ fn emitted_rows_window_bound(statements: &[Statement], rules: NameRules) -> Wind
             query,
             &mut CteScope {
                 ctes: WithNames::new(rules),
+                fold: ColumnNames::of(rules),
                 columns: None,
                 grain: None,
                 judge_shift: false,
@@ -3276,6 +3399,7 @@ fn emitted_rows_window_bound_on(
             query,
             &mut CteScope {
                 ctes: WithNames::new(rules),
+                fold: ColumnNames::of(rules),
                 columns: Some(columns),
                 grain,
                 judge_shift: judge.shift || (grain.is_some() && !judge.grain_only),
@@ -3305,7 +3429,7 @@ fn query_window_bound_as(
             // reference to itself resolves to whatever was in scope before
             // it (usually a base table), so its recursive branch is
             // unbounded unless filtered.
-            let list = lowercase_column_list(&cte.alias);
+            let list = lowercase_column_list(&cte.alias, scope.fold);
             let bound = query_window_bound_as(&cte.query, &list, scope);
             scope.ctes.insert(&cte.alias.name, bound);
         }
@@ -3341,7 +3465,7 @@ fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'
             // names (#3086).
             let first;
             let list = if !by_name {
-                let mut names = first_branch_output_names(body);
+                let mut names = first_branch_output_names(body, scope.fold);
                 if names.len() > list.len() {
                     for (slot, given) in names.iter_mut().zip(list) {
                         slot.clone_from(given);
@@ -3359,7 +3483,7 @@ fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'
             // entry at the position of the left column with its name.
             let by_name_list;
             let right_list: &[String] = if by_name && !list.is_empty() {
-                by_name_list = by_name_right_list(left, right, list);
+                by_name_list = by_name_right_list(left, right, list, scope.fold);
                 &by_name_list[..]
             } else if by_name {
                 &[]
@@ -3384,9 +3508,14 @@ fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'
 /// of a left column takes the list entry at that left column's position.
 /// Any other right column keeps its own name: it has no left match, or its
 /// match lies past the list or behind a left wildcard.
-fn by_name_right_list(left: &SetExpr, right: &SetExpr, list: &[String]) -> Vec<String> {
-    let left_names = first_branch_output_names(left);
-    first_branch_output_names(right)
+fn by_name_right_list(
+    left: &SetExpr,
+    right: &SetExpr,
+    list: &[String],
+    fold: ColumnNames,
+) -> Vec<String> {
+    let left_names = first_branch_output_names(left, fold);
+    first_branch_output_names(right, fold)
         .into_iter()
         .map(|name| {
             left_names
@@ -3403,23 +3532,23 @@ fn by_name_right_list(left: &SetExpr, right: &SetExpr, list: &[String]) -> Vec<S
 /// the alias, else the last part of a bare column. A term with no name
 /// holds an empty string, so positions stay aligned. The list stops at a
 /// wildcard, which hides the positions after it.
-fn first_branch_output_names(body: &SetExpr) -> Vec<String> {
+fn first_branch_output_names(body: &SetExpr, fold: ColumnNames) -> Vec<String> {
     match body {
         SetExpr::Select(select) => {
             let mut names = Vec::new();
             for item in &select.projection {
                 match item {
                     SelectItem::ExprWithAlias { alias, .. } => {
-                        names.push(alias.value.to_lowercase());
+                        names.push(fold.key(&alias.value));
                     }
                     SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
-                        names.push(ident.value.to_lowercase());
+                        names.push(fold.key(&ident.value));
                     }
                     SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
                         names.push(
                             parts
                                 .last()
-                                .map(|part| part.value.to_lowercase())
+                                .map(|part| fold.key(&part.value))
                                 .unwrap_or_default(),
                         );
                     }
@@ -3431,8 +3560,8 @@ fn first_branch_output_names(body: &SetExpr) -> Vec<String> {
             }
             names
         }
-        SetExpr::Query(query) => first_branch_output_names(&query.body),
-        SetExpr::SetOperation { left, .. } => first_branch_output_names(left),
+        SetExpr::Query(query) => first_branch_output_names(&query.body, fold),
+        SetExpr::SetOperation { left, .. } => first_branch_output_names(left, fold),
         _ => Vec::new(),
     }
 }
@@ -3446,7 +3575,7 @@ fn select_window_bound(
     // moves the value off the window emits rows its own filters and its
     // `FROM` bounded only before the move. Only a filter above it counts.
     if let (Some(columns), Some(grain)) = (scope.columns, scope.grain)
-        && select_moves_window(select, list, columns, grain)
+        && select_moves_window(select, list, columns, grain, scope.fold)
     {
         return WindowBound::default();
     }
@@ -3470,13 +3599,13 @@ fn select_window_bound(
     bound
 }
 
-/// The lowercased column list of a CTE or derived-table alias
+/// The compared names of the column list of a CTE or derived-table alias
 /// (`w(order_date)`), empty when there is none.
-fn lowercase_column_list(alias: &ast::TableAlias) -> Vec<String> {
+fn lowercase_column_list(alias: &ast::TableAlias, fold: ColumnNames) -> Vec<String> {
     alias
         .columns
         .iter()
-        .map(|column| column.name.value.to_lowercase())
+        .map(|column| fold.key(&column.name.value))
         .collect()
 }
 
@@ -3497,6 +3626,7 @@ fn select_moves_window(
     list: &[String],
     columns: &HashSet<String>,
     grain: rocky_ir::TimeGrain,
+    fold: ColumnNames,
 ) -> bool {
     let moves = |name: &str, expr: &Expr| columns.contains(name) && !keeps_window(expr, grain);
     // A wildcard hides the positions after it.
@@ -3514,7 +3644,7 @@ fn select_moves_window(
             SelectItem::ExprWithAlias { expr, alias } => {
                 let name = match listed {
                     Some(name) => name.clone(),
-                    None => alias.value.to_lowercase(),
+                    None => fold.key(&alias.value),
                 };
                 if moves(&name, expr) {
                     return true;
@@ -3524,9 +3654,10 @@ fn select_moves_window(
             SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
                 positions_known = false;
                 if let Some(replace) = &options.opt_replace
-                    && replace.items.iter().any(|element| {
-                        moves(&element.column_name.value.to_lowercase(), &element.expr)
-                    })
+                    && replace
+                        .items
+                        .iter()
+                        .any(|element| moves(&fold.key(&element.column_name.value), &element.expr))
                 {
                     return true;
                 }
@@ -3600,7 +3731,7 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope<'_>) -
         } => {
             let list = alias
                 .as_ref()
-                .map(lowercase_column_list)
+                .map(|alias| lowercase_column_list(alias, scope.fold))
                 .unwrap_or_default();
             query_window_bound_as(subquery, &list, scope)
         }
@@ -3668,7 +3799,8 @@ enum NullFilter {
 ///
 /// Holds only for the narrow shape where that is certain: one SELECT (no set
 /// operation), whose projection carries `column` as a bare column reference
-/// of the same name (so the WHERE reads the same value the output carries),
+/// of the same name, or one renamed only by case (so the WHERE reads the same
+/// value the output carries),
 /// and whose WHERE has a top-level `AND` conjunct `column <op> <expr>` or
 /// `<expr> <op> column` with `<op>` one of `=`, `<>`, `<`, `<=`, `>`, `>=`.
 /// Under SQL three-valued logic such a comparison is NULL, never TRUE, when
@@ -3708,37 +3840,50 @@ fn where_rejects_null_column(
     if adds_subtotal_rows {
         return false;
     }
-    // A column reference as its lowercased name parts, when its last part is
-    // `column`. The WHERE side must spell the same reference as the
-    // projection, so `SELECT p.d ... WHERE o.d > x` does not count.
+    // A column reference as its compared name parts. The WHERE side must
+    // spell the same reference as the projection, so
+    // `SELECT p.d ... WHERE o.d > x` does not count.
+    let names = ColumnNames::of(dialect.with_names);
     let column_ref = |expr: &Expr| -> Option<Vec<String>> {
-        let parts: Vec<String> = match expr {
-            Expr::Identifier(ident) => vec![ident.value.to_lowercase()],
+        match expr {
+            Expr::Identifier(ident) => Some(vec![names.key(&ident.value)]),
             Expr::CompoundIdentifier(idents) => {
-                idents.iter().map(|i| i.value.to_lowercase()).collect()
+                Some(idents.iter().map(|i| names.key(&i.value)).collect())
             }
-            _ => return None,
-        };
-        parts
-            .last()
-            .is_some_and(|last| last.eq_ignore_ascii_case(column))
-            .then_some(parts)
+            _ => None,
+        }
     };
-    let projected: Vec<Vec<String>> = select
-        .projection
-        .iter()
-        .filter_map(|item| match item {
-            SelectItem::UnnamedExpr(expr) => column_ref(expr),
-            SelectItem::ExprWithAlias { expr, alias } => alias
-                .value
-                .eq_ignore_ascii_case(column)
-                .then(|| column_ref(expr))
-                .flatten(),
-            SelectItem::ExprWithAliases { .. }
+    let mut projected: Vec<Vec<String>> = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) => projected.extend(
+                column_ref(expr)
+                    .filter(|parts| parts.last().is_some_and(|last| names.same(last, column))),
+            ),
+            // `DAY AS day` renames by case only, so `column` holds the value
+            // of `DAY`, and a filter on `DAY` counts.
+            SelectItem::ExprWithAlias { expr, alias } if names.same(&alias.value, column) => {
+                let Some(parts) = column_ref(expr).filter(|parts| {
+                    parts
+                        .last()
+                        .is_some_and(|last| last.eq_ignore_ascii_case(column))
+                }) else {
+                    continue;
+                };
+                // A bare `day` in the WHERE counts too: ClickHouse reads it
+                // as the alias, also beside a source column `day`
+                // (`prefer_column_name_to_alias` is off by default).
+                if parts.len() == 1 {
+                    projected.push(vec![names.key(column)]);
+                }
+                projected.push(parts);
+            }
+            SelectItem::ExprWithAlias { .. }
+            | SelectItem::ExprWithAliases { .. }
             | SelectItem::QualifiedWildcard(..)
-            | SelectItem::Wildcard(..) => None,
-        })
-        .collect();
+            | SelectItem::Wildcard(..) => {}
+        }
+    }
     if projected.is_empty() {
         return false;
     }
@@ -4060,18 +4205,18 @@ fn is_column_term(expr: &Expr) -> bool {
 /// as a column; it is left out, so a `time_column` named `day` is not matched
 /// by it, unless a later argument is a string unit (`TRUNC(day, 'MM')`). A
 /// bare column named `day` anywhere else is a column.
-fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
+fn column_term_names(expr: &Expr, fold: ColumnNames, out: &mut Vec<String>) {
     match expr {
-        Expr::Identifier(ident) => out.push(ident.value.to_lowercase()),
+        Expr::Identifier(ident) => out.push(fold.key(&ident.value)),
         Expr::CompoundIdentifier(idents) => {
             if let Some(last) = idents.last() {
-                out.push(last.value.to_lowercase());
+                out.push(fold.key(&last.value));
             }
         }
-        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => column_term_names(inner, out),
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => column_term_names(inner, fold, out),
         Expr::BinaryOp { left, right, .. } => {
-            column_term_names(left, out);
-            column_term_names(right, out);
+            column_term_names(left, fold, out);
+            column_term_names(right, fold, out);
         }
         Expr::Function(function) => {
             let args = plain_function_args(function).unwrap_or_default();
@@ -4083,7 +4228,7 @@ fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
                 args.len() > 1 && is_date_part(args[0]) && !args[1..].iter().any(string_unit),
             );
             for arg in &args[skip..] {
-                column_term_names(arg, out);
+                column_term_names(arg, fold, out);
             }
         }
         _ => {}
@@ -5021,6 +5166,7 @@ fn nullability_is_proven(
     relations: Relations<'_>,
     model: &str,
     column: &str,
+    names: ColumnNames,
 ) -> bool {
     let edges = graph.trace_column(model, column);
     if edges.is_empty() {
@@ -5040,9 +5186,18 @@ fn nullability_is_proven(
                 .is_none()
     });
     !reaches_edgeless_column
-        && edges
-            .into_iter()
-            .all(|edge| edge_input_is_known(edge, relations))
+        && edges.into_iter().all(|edge| {
+            // Case twins that disagree prove nothing about either (#3278).
+            relations
+                .case_twins(
+                    &edge.target.model,
+                    &edge.source.model,
+                    &edge.source.column,
+                    names,
+                )
+                .is_none()
+                && edge_input_is_known(edge, relations)
+        })
 }
 
 /// Refine explicit casts by parsing their target types from the model SQL.
@@ -5137,7 +5292,7 @@ pub(crate) fn infer_expr_type(expr: &Expr, scope: &TypeScope) -> (RockyType, boo
 
         // Qualified column: table.column
         Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-            let table = &parts[parts.len() - 2].value;
+            let table = &parts[parts.len() - 2];
             let col = &parts[parts.len() - 1].value;
             scope.lookup_qualified(table, col)
         }
@@ -6036,6 +6191,13 @@ fn sql_mentions_set_operation(sql: &str) -> bool {
         })
 }
 
+/// Whether `sql` contains a `USING` or `NATURAL` keyword as a whole word, in
+/// any case. Over-approximates, as [`sql_mentions_set_operation`] does.
+fn sql_mentions_merging_join(sql: &str) -> bool {
+    sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w.eq_ignore_ascii_case("using") || w.eq_ignore_ascii_case("natural"))
+}
+
 /// Whether a plain `CAST(x AS target)` can return NULL (or fail) for a
 /// non-null `x` of type `source`.
 ///
@@ -6643,7 +6805,7 @@ fn has_exact_type(expr: &Expr, scope: &TypeScope) -> bool {
         // expression that built it is (#2320).
         Expr::Identifier(ident) => scope.is_exact(&ident.value),
         Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-            scope.is_exact_qualified(&parts[parts.len() - 2].value, &parts[parts.len() - 1].value)
+            scope.is_exact_qualified(&parts[parts.len() - 2], &parts[parts.len() - 1].value)
         }
         Expr::CompoundIdentifier(_) | Expr::Cast { .. } => true,
         Expr::Nested(inner) => has_exact_type(inner, scope),
@@ -6850,9 +7012,18 @@ impl<'a> From<&'a [TypedColumn]> for RelationRef<'a> {
 pub(crate) struct InferEnv<'e, 'a> {
     pub(crate) lookup: &'e dyn Fn(&str) -> Option<RelationRef<'a>>,
     pub(crate) target: &'e OperandTarget,
+    /// What inference met on the way, whether or not it can answer.
+    pub(crate) notes: Option<&'e InferNotes>,
+}
+
+/// What inference tells its caller beside the columns ([`InferEnv::notes`]).
+#[derive(Default)]
+pub(crate) struct InferNotes {
     /// Set when some relation or join repeats a name and has a real column
     /// DuckDB may rename a later one to ([`WrittenNames::has_real_rename`]).
-    pub(crate) real_rename: Option<&'e Cell<bool>>,
+    real_rename: Cell<bool>,
+    /// The `USING` and `NATURAL` keys that have no one type (#3278).
+    untyped_keys: RefCell<HashSet<CiKey<'static>>>,
 }
 
 fn infer_select_types_with_lookup<'a>(
@@ -6860,16 +7031,16 @@ fn infer_select_types_with_lookup<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
 ) -> Result<SelectInference, String> {
-    infer_select_types_noting_renames(sql, lookup, target, &Cell::new(false))
+    infer_select_types_noting(sql, lookup, target, &InferNotes::default())
 }
 
-/// [`infer_select_types_with_lookup`], which also sets `real_rename` (see
-/// [`InferEnv::real_rename`]), whether or not it can answer.
-fn infer_select_types_noting_renames<'a>(
+/// [`infer_select_types_with_lookup`], which also fills `notes` (see
+/// [`InferEnv::notes`]), whether or not it can answer.
+fn infer_select_types_noting<'a>(
     sql: &str,
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
-    real_rename: &Cell<bool>,
+    notes: &InferNotes,
 ) -> Result<SelectInference, String> {
     let stmts = target
         .parse_dialect()
@@ -6884,7 +7055,7 @@ fn infer_select_types_noting_renames<'a>(
         InferEnv {
             lookup: &relation,
             target,
-            real_rename: Some(real_rename),
+            notes: Some(notes),
         },
     )
 }
@@ -7098,7 +7269,7 @@ fn check_set_branch_types<'a>(
     let env = InferEnv {
         lookup: &relation,
         target,
-        real_rename: None,
+        notes: None,
     };
     let mut walk = SetBranchWalk {
         model_name,
@@ -7341,9 +7512,10 @@ struct StarOptions<'q> {
     excluded: Vec<&'q str>,
     replaced: Vec<(&'q str, &'q Expr)>,
     /// Names `REPLACE` has already recomputed in this star.
-    replaced_names: HashSet<CiKey<'static>>,
+    replaced_names: Vec<String>,
     /// Every target is DuckDB, whose reading of a repeated name is known.
     duckdb: bool,
+    names: ColumnNames,
 }
 
 /// The error for a `*` over columns Rocky does not know all of. Any number of
@@ -7403,8 +7575,9 @@ impl<'q> StarOptions<'q> {
         Ok(Self {
             excluded,
             replaced,
-            replaced_names: HashSet::new(),
+            replaced_names: Vec::new(),
             duckdb: every_target_is_duckdb(target),
+            names: ColumnNames::of(target.parse_dialect().with_names),
         })
     }
 
@@ -7417,7 +7590,11 @@ impl<'q> StarOptions<'q> {
     fn check_names(&self, names: &WrittenNames) -> Result<(), String> {
         let replaced = self.replaced.iter().map(|(name, _)| name);
         for name in self.excluded.iter().chain(replaced) {
-            if names.is_rename(name) || (names.is_repeated(name) && !self.duckdb) {
+            let repeated = match self.names {
+                ColumnNames::Folded => names.is_repeated(name),
+                ColumnNames::AsSpelled => names.spelled_repeats.contains(*name),
+            };
+            if names.is_rename(name) || (repeated && !self.duckdb) {
                 return Err(REPEATED_NAME_IN_STAR_OPTION.to_string());
             }
         }
@@ -7439,16 +7616,21 @@ impl<'q> StarOptions<'q> {
         if self
             .excluded
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(&col.name))
+            .any(|name| self.names.same(name, &col.name))
         {
             return Ok(());
         }
         if let Some((_, expr)) = self
             .replaced
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
+            .find(|(name, _)| self.names.same(name, &col.name))
         {
-            if self.replaced_names.insert(CiKey::owned(col.name.clone())) {
+            let again = self
+                .replaced_names
+                .iter()
+                .any(|name| self.names.same(name, &col.name));
+            if !again {
+                self.replaced_names.push(col.name.clone());
                 inferred.push_expression(col.name.clone(), expr, scope);
             } else if !self.duckdb {
                 return Err(REPEATED_NAME_IN_STAR_OPTION.to_string());
@@ -7516,8 +7698,17 @@ fn infer_select_types_in_scope(
                 let Some(name) = name.0.last().and_then(ast::ObjectNamePart::as_ident) else {
                     continue;
                 };
-                for relation in &from_scope.relations {
-                    if relation.qualifier.eq_ignore_ascii_case(&name.value) {
+                // The one relation the warehouse's rules name, when several
+                // answer ignoring case (#3196). Else every one that answers.
+                let rules = env.target.parse_dialect().with_names;
+                let bindings = from_scope.relations.iter().map(|r| r.binding.as_ref());
+                let only = one_named(rules, bindings, name);
+                for (index, relation) in from_scope.relations.iter().enumerate() {
+                    let named = match only {
+                        Some(only) => only == index,
+                        None => relation.qualifier.eq_ignore_ascii_case(&name.value),
+                    };
+                    if named {
                         if relation.unknown_columns {
                             return Err(STAR_OVER_UNKNOWN_COLUMNS.to_string());
                         }
@@ -7581,7 +7772,7 @@ enum SubtotalKeys {
 
 /// A rolled-up key that is a column: `name`, or `qualifier.name`.
 struct ColumnKey {
-    qualifier: Option<String>,
+    qualifier: Option<ast::Ident>,
     name: String,
 }
 
@@ -7628,7 +7819,7 @@ impl SubtotalKeys {
                     name: ident.value.clone(),
                 },
                 Expr::CompoundIdentifier(idents) if idents.len() >= 2 => ColumnKey {
-                    qualifier: Some(idents[idents.len() - 2].value.clone()),
+                    qualifier: Some(idents[idents.len() - 2].clone()),
                     name: idents[idents.len() - 1].value.clone(),
                 },
                 _ => return Some(Self::Any),
@@ -7664,13 +7855,23 @@ impl SubtotalKeys {
             return rolled;
         };
         for key in keys {
+            let twins = rolled
+                .qualified_twins
+                .values_mut()
+                .chain(std::iter::once(&mut rolled.twins));
+            for (_, nullable) in twins
+                .flat_map(|t| t.iter_mut())
+                .filter(|(name, _)| name.eq_ignore_ascii_case(&key.name))
+            {
+                *nullable = true;
+            }
             if let Some(value) = rolled.columns.get_mut(CiStr::new(&key.name)) {
                 value.1 = true;
             }
             let own_table = key
                 .qualifier
-                .as_deref()
-                .and_then(|q| rolled.qualified.get_mut(CiStr::new(q)));
+                .as_ref()
+                .and_then(|q| rolled.qualified.get_mut(CiStr::new(scope.table_key(q))));
             match own_table {
                 Some(table) => {
                     if let Some(value) = table.get_mut(CiStr::new(&key.name)) {
@@ -7783,13 +7984,39 @@ pub(crate) fn select_type_scope(
     let mut type_scope = TypeScope::with_target(env.target.clone());
     type_scope.plain_group_by = has_plain_group_by(select);
     type_scope.inexact.clone_from(&from_scope.inexact);
-    for relation in &from_scope.relations {
+    // Each relation is entered under its qualifier. One that shares a name
+    // is also entered alone, under a key no SQL name can spell (#3196).
+    let bound: Vec<Option<String>> = from_scope
+        .relations
+        .iter()
+        .map(|r| r.binding.as_ref().map(|b| b.value.to_ascii_lowercase()))
+        .collect();
+    let keys: Vec<Vec<String>> = from_scope
+        .relations
+        .iter()
+        .zip(&bound)
+        .enumerate()
+        .map(|(index, (relation, name))| {
+            let mut keys = vec![relation.qualifier.clone()];
+            if let Some(binding) = &relation.binding
+                && bound.iter().filter(|other| *other == name).count() > 1
+            {
+                let own = format!("\0{index}");
+                type_scope.shared.push((binding.clone(), own.clone()));
+                keys.push(own);
+            }
+            keys
+        })
+        .collect();
+    for (relation, keys) in from_scope.relations.iter().zip(&keys) {
         if !relation.inexact.is_empty() {
-            type_scope
-                .qualified_inexact
-                .entry(CiKey::owned(relation.qualifier.clone()))
-                .or_default()
-                .extend(relation.inexact.iter().cloned());
+            for key in keys {
+                type_scope
+                    .qualified_inexact
+                    .entry(CiKey::owned(key.clone()))
+                    .or_default()
+                    .extend(relation.inexact.iter().cloned());
+            }
         }
     }
     for col in &from_scope.columns {
@@ -7804,7 +8031,7 @@ pub(crate) fn select_type_scope(
             *ty = (RockyType::Unknown, true);
         }
     }
-    for relation in &from_scope.relations {
+    for (relation, keys) in from_scope.relations.iter().zip(&keys) {
         // A name one relation exposes twice (`up AS k(ts)` over `id, ts`) is
         // ambiguous too: the warehouse does not read the later column by it
         // (#3229). Nor is `ts_1` clear there: DuckDB may give that name to
@@ -7815,18 +8042,87 @@ pub(crate) fn select_type_scope(
             } else {
                 (col.data_type.clone(), col.nullable)
             };
-            type_scope
-                .qualified
-                .entry(CiKey::owned(relation.qualifier.clone()))
-                .or_default()
-                .insert(CiKey::owned(col.name.clone()), ty);
+            for key in keys {
+                type_scope
+                    .qualified
+                    .entry(CiKey::owned(key.clone()))
+                    .or_default()
+                    .insert(CiKey::owned(col.name.clone()), ty.clone());
+            }
+        }
+    }
+    if ColumnNames::of(env.target.parse_dialect().with_names) == ColumnNames::AsSpelled {
+        type_scope.twins = twin_nullability(&from_scope.columns);
+        for (relation, keys) in from_scope.relations.iter().zip(&keys) {
+            for key in keys {
+                type_scope
+                    .qualified_twins
+                    .entry(CiKey::owned(key.clone()))
+                    .or_default()
+                    .extend(twin_nullability(&relation.columns));
+            }
         }
     }
     (from_scope, type_scope)
 }
 
+/// The one binding `reference` names by `rules`, among several that answer to
+/// it ignoring case: in `t1 AS "O" JOIN t2 AS o`, PostgreSQL reads `o` as the
+/// second. `None` when fewer than two answer or the rules do not single one
+/// out. Lineage picks the same way (`rocky_sql::lineage`).
+fn one_named<'a>(
+    rules: NameRules,
+    bindings: impl Iterator<Item = Option<&'a ast::Ident>>,
+    reference: &ast::Ident,
+) -> Option<usize> {
+    let answering: Vec<(usize, &ast::Ident)> = bindings
+        .enumerate()
+        .filter_map(|(index, binding)| Some((index, binding?)))
+        .filter(|(_, b)| b.value.eq_ignore_ascii_case(&reference.value))
+        .collect();
+    if answering.len() < 2 {
+        return None;
+    }
+    let mut exact = answering
+        .into_iter()
+        .filter(|(_, b)| same_name(rules, b, reference) == Some(true));
+    match (exact.next(), exact.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
+}
+
+/// The nullable bit of each column that another one differs from only by case,
+/// by spelling. A spelling `columns` has twice names no one column, so it
+/// stays nullable.
+fn twin_nullability(columns: &[TypedColumn]) -> HashMap<String, bool> {
+    let mut first: HashMap<CiKey<'static>, &str> = HashMap::new();
+    let mut folded: HashSet<CiKey<'static>> = HashSet::new();
+    for col in columns {
+        let spelling = first
+            .entry(CiKey::owned(col.name.clone()))
+            .or_insert(col.name.as_str());
+        if *spelling != col.name {
+            folded.insert(CiKey::owned(col.name.clone()));
+        }
+    }
+    let mut twins = HashMap::new();
+    for col in columns {
+        if folded.contains(CiStr::new(&col.name)) {
+            twins
+                .entry(col.name.clone())
+                .and_modify(|nullable| *nullable = true)
+                .or_insert(col.nullable);
+        }
+    }
+    twins
+}
+
 pub(crate) struct RelationColumns {
     qualifier: String,
+    /// The name a column qualifies this relation by, quoted or not: its
+    /// alias, else the last part of its table name.
+    binding: Option<ast::Ident>,
     columns: Vec<TypedColumn>,
     /// Names in `columns` whose type is a guess (see [`RelationRef`]).
     inexact: HashSet<CiKey<'static>>,
@@ -7846,12 +8142,18 @@ struct WrittenNames {
     all: HashSet<CiKey<'static>>,
     /// The names one relation has more than once.
     repeated: HashSet<CiKey<'static>>,
+    /// The names one relation has more than once with the same spelling.
+    spelled_repeats: HashSet<String>,
 }
 
 impl WrittenNames {
     fn add_relation(&mut self, columns: &[TypedColumn]) {
         let mut seen = HashSet::new();
+        let mut spelled = HashSet::new();
         for col in columns {
+            if !spelled.insert(col.name.as_str()) {
+                self.spelled_repeats.insert(col.name.clone());
+            }
             let name = CiKey::owned(col.name.clone());
             if !seen.insert(name.clone()) {
                 self.repeated.insert(name.clone());
@@ -7863,6 +8165,7 @@ impl WrittenNames {
     fn extend(&mut self, other: Self) {
         self.all.extend(other.all);
         self.repeated.extend(other.repeated);
+        self.spelled_repeats.extend(other.spelled_repeats);
     }
 
     fn is_repeated(&self, name: &str) -> bool {
@@ -7899,8 +8202,8 @@ impl WrittenNames {
     /// [`Self::has_real_rename`], noted in `env` when so.
     fn note_real_rename(&self, env: InferEnv<'_, '_>) -> bool {
         let found = self.has_real_rename();
-        if found && let Some(noted) = env.real_rename {
-            noted.set(true);
+        if found && let Some(notes) = env.notes {
+            notes.real_rename.set(true);
         }
         found
     }
@@ -7919,15 +8222,27 @@ fn mentions_rename_suffix(text: &str) -> bool {
 /// name, so `USING`, `NATURAL`, `EXCLUDE` and `REPLACE` act on the column
 /// DuckDB acts on (#3244).
 fn rename_repeated_columns(columns: &mut [TypedColumn]) {
-    let mut taken: HashSet<CiKey<'static>> = HashSet::new();
+    let mut taken = DuckDbNames::default();
     for col in columns {
-        let mut name = col.name.clone();
+        col.name = taken.claim(&col.name);
+    }
+}
+
+/// The names DuckDB gives the columns of one relation, taken one at a time in
+/// column order. A repeated name gets the first free name of `n_1`, `n_2` and
+/// so on.
+#[derive(Default)]
+pub(crate) struct DuckDbNames(HashSet<CiKey<'static>>);
+
+impl DuckDbNames {
+    pub(crate) fn claim(&mut self, written: &str) -> String {
+        let mut name = written.to_string();
         let mut index = 0;
-        while !taken.insert(CiKey::owned(name.clone())) {
+        while !self.0.insert(CiKey::owned(name.clone())) {
             index += 1;
-            name = format!("{}_{index}", col.name);
+            name = format!("{written}_{index}");
         }
-        col.name = name;
+        name
     }
 }
 
@@ -8000,6 +8315,11 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
                     key.data_type = RockyType::Unknown;
                     key.nullable = true;
                 }
+                if key.data_type == RockyType::Unknown
+                    && let Some(notes) = env.notes
+                {
+                    notes.untyped_keys.borrow_mut().insert(name.clone());
+                }
             }
         }
         if matches!(
@@ -8036,7 +8356,7 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
     left
 }
 
-fn every_target_is_duckdb(target: &OperandTarget) -> bool {
+pub(crate) fn every_target_is_duckdb(target: &OperandTarget) -> bool {
     let dialects = target.known_dialects();
     !dialects.is_empty() && dialects.iter().all(|d| *d == OperandDialect::DuckDb)
 }
@@ -8235,6 +8555,15 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
     let mut written = WrittenNames::default();
     // The columns of a table before `rename_repeated_columns`.
     let mut table_columns = None;
+    let binding = match (table_factor_alias(factor), factor) {
+        (Some(alias), _) => Some(alias.name.clone()),
+        (None, TableFactor::Table { name, .. }) => name
+            .0
+            .last()
+            .and_then(ast::ObjectNamePart::as_ident)
+            .cloned(),
+        _ => None,
+    };
     let (qualifier, mut columns, inexact, alias) = match factor {
         TableFactor::Table { name, alias, .. } => {
             let name = name.to_string();
@@ -8321,6 +8650,7 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
     JoinScope {
         relations: vec![RelationColumns {
             qualifier,
+            binding,
             columns: columns.clone(),
             inexact: inexact.clone(),
             written: written.clone(),
@@ -9772,6 +10102,16 @@ mod tests {
                 "{group_by}"
             );
         }
+    }
+
+    /// #3271: on ClickHouse a comparison on `DAY` says nothing about `day`.
+    #[test]
+    fn where_reads_a_case_twin_as_another_column_on_clickhouse() {
+        let sql = "SELECT day FROM t WHERE DAY >= '2024-01-01'";
+        let rejects =
+            |dialect| where_rejects_null_column(sql, "day", NullFilter::Comparison, dialect);
+        assert!(rejects(ParseDialect::UNTARGETED));
+        assert!(!rejects(OperandDialect::parse_dialect_of("clickhouse")));
     }
 
     /// An output whose name lineage and inference spell differently (an
