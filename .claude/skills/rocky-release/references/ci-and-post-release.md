@@ -11,7 +11,7 @@ Path-filtered workflows in `.github/workflows/`:
 - `engine-bench.yml` — only PRs labeled `perf` touching `engine/crates/**` or `engine/Cargo.*`
 - `engine-release.yml` — **full 5-target matrix build on tag `engine-v*` push**. Owns the GitHub Release creation + binary uploads + `checksums.txt`.
 - `sdk-release.yml` / `dagster-release.yml` / `vscode-release.yml` — tag-triggered (`sdk-v*` / `dagster-v*` / `vscode-v*`) release + publish
-- `engine-wasm-release.yml` — builds `rocky-wasm` and publishes to npm on `engine-wasm-v*` tags (independent of CLI releases). Same draft-until-last-step shape as the other four; an unset `NPM_TOKEN` fails the run here and stays a no-op on a fork
+- `engine-wasm-release.yml` — builds `rocky-wasm` and publishes to npm on `engine-wasm-v*` tags (independent of CLI releases). Same draft-until-last-step shape as the other four. It waits for approval in the `release` environment before it builds. `NPM_TOKEN` belongs in that environment; an unset one fails the run here and stays a no-op on a fork
 - `engine-docs.yml` — build + deploy Astro docs from `docs/` to GitHub Pages
 - `codegen-drift.yml` — fails any PR where committed bindings drift from `just codegen` output
 
