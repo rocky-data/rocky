@@ -17,16 +17,19 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 REPO = "rocky-data/rocky"
 OWNER_ID = 15011339  # the maintainer's account: only its pull requests and issues are read
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+SAFE_PATH_RE = re.compile(r"[\w./+-]+", re.A)  # the only paths printed as they are
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
 CLOSES_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.I)
 # Generated or vendored text: its diff is named, its content is left out.
 GENERATED_RE = re.compile(
-    r"^schemas/|types_generated/|types/generated/|fixtures_generated/|(^|/)(Cargo\.lock|package-lock\.json|uv\.lock)$"
+    r"^schemas/|^sdk/python/src/rocky_sdk/types_generated/|^editors/vscode/src/types/generated/"
+    r"|^integrations/dagster/tests/fixtures_generated/|(^|/)(Cargo\.lock|package-lock\.json|uv\.lock)$"
 )
 MAX_DIFF = 300_000  # characters
 MAX_FILES = 250_000
@@ -104,6 +107,9 @@ def split_diff(diff):
         match = re.match(r"diff --git a/.+? b/(.+)", part)
         if match:
             out.append((match.group(1), part))
+    # Git quotes an unusual file name, and such a header does not match. Never drop a file in silence.
+    if len(out) != len(re.findall(r"(?m)^diff --git ", diff)):
+        raise Refused("a file name in the diff cannot be read")
     return out
 
 
@@ -152,6 +158,8 @@ def collect(number, head):
     parts = split_diff(gh(f"repos/{REPO}/compare/main...{head}", accept="application/vnd.github.diff"))
     if not parts:
         raise Refused("the diff is empty")
+    if head == pr["head"]["sha"] and pr.get("changed_files") not in (None, len(parts)):
+        raise Refused("the diff does not hold every changed file")
     left_out, diff = [], []
     for path, part in parts:
         if GENERATED_RE.search(path):
@@ -165,7 +173,7 @@ def collect(number, head):
 
     def read(path):
         try:
-            return gh(f"repos/{REPO}/contents/{path}?ref={head}", accept="application/vnd.github.raw+json")
+            return gh(f"repos/{REPO}/contents/{quote(path)}?ref={head}", accept="application/vnd.github.raw+json")
         except (Refused, UnicodeDecodeError):
             return None
 
@@ -212,9 +220,14 @@ def plain(text, limit):
     """Model text as harmless one-line public text: no links, mentions, HTML or Markdown structure."""
     text = re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+", " ", str(text))
     text = re.sub(r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.)\S+", "(link removed)", text)
-    text = text.replace("<", "‹").replace(">", "›").replace("@", "(at)")
+    text = text.replace("&", "＆").replace("<", "‹").replace(">", "›").replace("@", "(at)")
     text = re.sub(r"[\[\]|]", " ", text)
     text = re.sub(r"#(?=\d)", "no. ", text)  # a review must not link or close anything
+    text = re.sub(r"(?i)\bGH-(?=\d)", "no. ", text)
+    text = re.sub(r"\b([0-9a-f]{7})[0-9a-f]{0,33}\b", lambda m: m.group(1)[:6] if re.search(r"\d", m.group(0)) else m.group(0), text)
+    # Never read like a review record, which other tools look for.
+    text = re.sub(r"\b(CLEAN|BLOCK)\b", lambda m: m.group(0).lower(), text)
+    text = re.sub(r"(?i)\bverdict\b", "result", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
@@ -231,7 +244,7 @@ def report(data, result, model):
     blocking, nits = [], []
     for finding in verdict["findings"]:
         # The path is taken from the diff, never from the model.
-        path = finding["file"] if finding["file"] in data["paths"] else None
+        path = finding["file"] if finding["file"] in data["paths"] and SAFE_PATH_RE.fullmatch(finding["file"]) else None
         where = f"`{path}:{int(finding['line'])}`" if path else "(place not in the diff)"
         line = f"- {where}: {plain(finding['problem'], 400)} Fix: {plain(finding['fix'], 250)}"
         (blocking if finding["severity"] == "blocking" else nits).append(line)
@@ -248,6 +261,10 @@ def report(data, result, model):
     hidden = max(0, len(blocking) - 6) + max(0, len(nits) - 3)
     if hidden:
         out.append(f"- {hidden} more not shown.")
+    if data["left_out"]:
+        names = "; ".join(plain(name, 120) for name in data["left_out"][:5])
+        more = f"; and {len(data['left_out']) - 5} more" if len(data["left_out"]) > 5 else ""
+        out += ["", f"Not shown in full to the reviewer: {names}{more}."]
     if verdict["owner_decision"]:
         out += ["", f"Needs the maintainer's decision: {plain(verdict['owner_reason'], 250)}"]
     if verdict["not_checked"].strip():

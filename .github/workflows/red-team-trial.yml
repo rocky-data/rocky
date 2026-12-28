@@ -106,6 +106,7 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           MODEL: ${{ inputs.model }}
+          ENABLE_CLAUDEAI_MCP_SERVERS: "false"
         run: |
           if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
             echo "::error::CLAUDE_CODE_OAUTH_TOKEN is not set in the red-team-review environment"
@@ -122,6 +123,7 @@ jobs:
             --effort high \
             --tools "" \
             --strict-mcp-config \
+            --disallowedTools "mcp__*" \
             --setting-sources "" \
             --no-session-persistence \
             --output-format json \

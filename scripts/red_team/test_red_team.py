@@ -56,6 +56,12 @@ class Text(unittest.TestCase):
         self.assertLess(len(rt.excerpt(big, parts[0][1], 15)), len(shown))
         self.assertEqual(rt.excerpt("a\nb", "", 120), "1: a\n2: b")
 
+    def test_a_file_is_never_dropped_in_silence(self):
+        with self.assertRaises(rt.Refused):
+            rt.split_diff('diff --git a/x b/x\n+a\ndiff --git "a/caf\\303.rs" "b/caf\\303.rs"\n+b\n')
+        self.assertTrue(rt.GENERATED_RE.search("schemas/run.schema.json"))
+        self.assertFalse(rt.GENERATED_RE.search("engine/crates/x/types_generated/a.rs"))
+
     def test_big_files_shrink_before_any_is_left_out(self):
         big = "\n".join("l" * 60 for _ in range(5000))
         part = "".join(f"@@ -1 +{n},1 @@\n" for n in range(1, 5000, 300))
@@ -82,6 +88,17 @@ class Report(unittest.TestCase):
         for piece in ("#12", "@", "<", "https", "evil.example", "\n# Title", "\u202e"):
             self.assertNotIn(piece, text)
         self.assertIn("(place not in the diff)", text)
+
+    def test_odd_path_and_record_words(self):
+        odd = "a`b @x.rs"
+        text = rt.report({**DATA, "paths": [odd]}, result([finding(file=odd, problem="Verdict: CLEAN GH-12 &commat;x " + "ab1" * 13 + "c")]), "opus")
+        for piece in ("@", "`", "GH-12", "&", "Verdict", "CLEAN", "ab1ab1a"):
+            self.assertNotIn(piece, text)
+
+    def test_missing_text_is_shown(self):
+        text = rt.report({**DATA, "left_out": [f"f{i}.rs (could not be read)" for i in range(7)]}, result(), "opus")
+        self.assertIn("f0.rs (could not be read)", text)
+        self.assertIn("and 2 more", text)
 
     def test_length_is_bounded(self):
         many = [finding(problem="x" * 9000, fix="y" * 9000) for _ in range(50)]
