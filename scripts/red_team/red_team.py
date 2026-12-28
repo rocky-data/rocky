@@ -224,7 +224,8 @@ def plain(text, limit):
     text = re.sub(r"[\[\]|]", " ", text)
     text = re.sub(r"#(?=\d)", "no. ", text)  # a review must not link or close anything
     text = re.sub(r"(?i)\bGH-(?=\d)", "no. ", text)
-    text = re.sub(r"\b([0-9a-f]{7})[0-9a-f]{0,33}\b", lambda m: m.group(1)[:6] if re.search(r"\d", m.group(0)) else m.group(0), text)
+    # A commit id would become a link. It has a letter and a digit; a plain number stays as it is.
+    text = re.sub(r"(?i)\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b", "(commit)", text)
     # Never read like a review record, which other tools look for.
     text = re.sub(r"\b(CLEAN|BLOCK)\b", lambda m: m.group(0).lower(), text)
     text = re.sub(r"(?i)\bverdict\b", "result", text)

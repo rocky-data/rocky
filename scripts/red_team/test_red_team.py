@@ -95,6 +95,10 @@ class Report(unittest.TestCase):
         for piece in ("@", "`", "GH-12", "&", "Verdict", "CLEAN", "ab1ab1a"):
             self.assertNotIn(piece, text)
 
+    def test_numbers_survive_and_commit_ids_do_not(self):
+        self.assertEqual(rt.plain("fails at 1000000 rows on 20261228", 99), "fails at 1000000 rows on 20261228")
+        self.assertEqual(rt.plain("see A48B1295 and a48b1295428866a75b6d073e8252627d10b4ff5c", 99), "see (commit) and (commit)")
+
     def test_missing_text_is_shown(self):
         text = rt.report({**DATA, "left_out": [f"f{i}.rs (could not be read)" for i in range(7)]}, result(), "opus")
         self.assertIn("f0.rs (could not be read)", text)
