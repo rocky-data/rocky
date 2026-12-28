@@ -14,7 +14,8 @@ git push origin sdk-v0.2.0
 The tag push triggers `sdk-release.yml`, which:
 
 1. `ensure-release` — creates the `sdk-v0.2.0` GitHub Release if missing, as a **draft** (`--draft --latest=false`). An existing draft (the local fallback) is used as it is. An existing published release stops the run.
-2. `publish-pypi` — `uv build`, publish via `pypa/gh-action-pypi-publish` using **OIDC** (trusted publisher; no token in repo secrets), attach `dist/*` to the GH Release (wheel, sdist, and the two `.publish.attestation` files the publish step writes), then publish the release (`gh release edit --draft=false --latest=false`) as the last step.
+2. `build` — `uv build` with a read-only token. Stops when the tag and the package version differ.
+3. `publish-pypi` — runs in the `release` environment, so it waits for approval when that environment requires a reviewer. Checks the two files against the build, publishes via `pypa/gh-action-pypi-publish` using **OIDC** (trusted publisher; no token in repo secrets), attach `dist/*` to the GH Release (wheel, sdist, and the two `.publish.attestation` files the publish step writes), then publish the release (`gh release edit --draft=false --latest=false`) as the last step.
 
 **Ordering rule:** release `rocky-sdk` *before* any `dagster-rocky` release that raises its `rocky-sdk>=…` floor — the published dagster wheel resolves the SDK from PyPI, not the monorepo path source.
 
@@ -37,7 +38,8 @@ git push origin dagster-v0.4.0
 The tag push triggers `dagster-release.yml`, which:
 
 1. `ensure-release` — creates the `dagster-v0.4.0` GitHub Release if missing, as a **draft** (`--draft --latest=false`). An existing draft (the local fallback) is used as it is. An existing published release stops the run.
-2. `publish-pypi` — `uv build`, publish via `pypa/gh-action-pypi-publish` using **OIDC** (trusted publisher; no token in repo secrets), attach `dist/*` to the GH Release (wheel, sdist, and the two `.publish.attestation` files), then publish the release (`gh release edit --draft=false --latest=false`) as the last step.
+2. `build` — `uv build` with a read-only token. Stops when the tag and the package version differ.
+3. `publish-pypi` — runs in the `release` environment, so it waits for approval when that environment requires a reviewer. Checks the two files against the build, publishes via `pypa/gh-action-pypi-publish` using **OIDC** (trusted publisher; no token in repo secrets), attach `dist/*` to the GH Release (wheel, sdist, and the two `.publish.attestation` files), then publish the release (`gh release edit --draft=false --latest=false`) as the last step.
 
 ### Dagster fallback: local build
 
