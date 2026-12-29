@@ -1,6 +1,9 @@
 name: red-team-trial
 
-# A trial of an automatic review on one pull request, started by hand. It is
+# A trial of an automatic review on one pull request, started by hand or by a
+# timer. The timer takes one open engine pull request by the maintainer, reviews
+# each change once and updates one comment. `DAILY_LIMIT` in red_team.py caps it.
+# To stop it: `gh workflow disable red-team-trial.yml`. It is
 # advice: it is not a required check, and no rule or script counts it as a
 # review.
 #
@@ -11,6 +14,8 @@ name: red-team-trial
 # See .github/SECURITY_ENVIRONMENTS.md, `red-team-review`.
 
 on:
+  schedule:
+    - cron: '13,43 0-23 * * 0-6'
   workflow_dispatch:
     inputs:
       pr:
@@ -37,7 +42,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: red-team-trial-${{ inputs.pr }}
+  group: red-team-trial-${{ inputs.pr || 'timer' }}
   cancel-in-progress: false
 
 jobs:
@@ -47,9 +52,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       issues: read
       pull-requests: read
+    outputs:
+      pr: ${{ steps.pick.outputs.pr || inputs.pr }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,14 +66,36 @@ jobs:
       - name: Test the trial's own script
         run: python3 -m unittest discover -s scripts/red_team
 
-      - name: Collect
+      - name: Pick the next change
+        id: pick
+        if: github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ inputs.pr }}
-          HEAD: ${{ inputs.head }}
+        run: |
+          python3 -I scripts/red_team/red_team.py pick > picked.txt
+          cat picked.txt
+          cat picked.txt >> "$GITHUB_OUTPUT"
+
+      # Marked before the review, so a change that fails is not tried again every half hour.
+      - name: Mark the change as taken
+        if: steps.pick.outputs.pr
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.pick.outputs.marker }}
+          path: picked.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Collect
+        if: steps.pick.outputs.pr || inputs.pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.pick.outputs.pr || inputs.pr }}
+          HEAD: ${{ steps.pick.outputs.head || inputs.head }}
         run: python3 -I scripts/red_team/red_team.py collect --pr "$PR" --head "$HEAD" --out input.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.pick.outputs.pr || inputs.pr
         with:
           name: input
           path: input.json
@@ -76,6 +106,7 @@ jobs:
   review:
     name: Review
     needs: collect
+    if: needs.collect.outputs.pr
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: red-team-review
@@ -105,7 +136,7 @@ jobs:
       - name: Review
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          MODEL: ${{ inputs.model }}
+          MODEL: ${{ inputs.model || 'opus' }}
           ENABLE_CLAUDEAI_MCP_SERVERS: "false"
         run: |
           if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
@@ -166,7 +197,7 @@ jobs:
 
       - name: Write the report
         env:
-          MODEL: ${{ inputs.model }}
+          MODEL: ${{ inputs.model || 'opus' }}
         run: |
           python3 -I scripts/red_team/red_team.py report \
             --in "$RUNNER_TEMP/in/input.json" \
@@ -176,8 +207,8 @@ jobs:
           cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment on the pull request
-        if: inputs.comment
+        if: github.event_name == 'schedule' || inputs.comment
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ inputs.pr }}
-        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/report.md"
+          PR: ${{ needs.collect.outputs.pr }}
+        run: python3 -I scripts/red_team/red_team.py post --pr "$PR" --body "$RUNNER_TEMP/report.md"
