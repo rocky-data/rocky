@@ -28,7 +28,7 @@ REPO = "rocky-data/rocky"
 OWNER_ID = 15011339  # the maintainer's account: only its pull requests and issues are read
 BOT_ID = 41898282  # github-actions[bot]
 TITLE = "**Automatic review, trial: "  # the start of every comment this posts
-DAILY_LIMIT = 8  # reviews in 24 hours, started by hand or by the timer
+DAILY_LIMIT = 8  # the timer stops at this many reviews in 24 hours; those started by hand count too
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 SAFE_PATH_RE = re.compile(r"[\w./+-]+", re.A)  # the only paths printed as they are
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
@@ -81,11 +81,11 @@ def gh(path, accept="application/vnd.github+json", pages=False):
     return out.stdout
 
 
-def pages(text):
+def pages(text, key=None):
     decoder, items, text = json.JSONDecoder(), [], text.strip()
     while text:
         page, end = decoder.raw_decode(text)
-        items.extend(page)
+        items.extend(page[key] if key else page)
         text = text[end:].strip()
     return items
 
@@ -122,7 +122,9 @@ def split_diff(diff):
 
 def change_id(diff):
     """One id for one change. Merging `main` into the branch moves lines but keeps the id."""
-    kept = [re.sub(r"^@@ .*? @@.*", "@@", line) for line in diff.splitlines() if not line.startswith("index ")]
+    # The `index` line is the only trace of a binary file's new content.
+    kept = [re.sub(r"^@@ .*? @@.*", "@@", line) for part in re.split(r"(?m)^(?=diff --git )", diff)
+            for line in part.splitlines() if "\nBinary files " in part or not line.startswith("index ")]
     return hashlib.sha256("\n".join(kept).encode()).hexdigest()[:16]
 
 
@@ -135,7 +137,9 @@ def from_main(artifacts):
 
 
 def artifacts(name):
-    return from_main(json.loads(gh(f"repos/{REPO}/actions/artifacts?per_page=100&name={name}"))["artifacts"])
+    # Every page: a fork can upload many artifacts of one name and push the real ones off the first page.
+    # Too many to read in time stops the run, so no review starts.
+    return from_main(pages(gh(f"repos/{REPO}/actions/artifacts?per_page=100&name={name}", pages=True), "artifacts"))
 
 
 def pick(now=None):
@@ -154,7 +158,7 @@ def pick(now=None):
             diff = gh(f"repos/{REPO}/compare/main...{head}", accept="application/vnd.github.diff")
         except (Refused, UnicodeDecodeError):
             continue  # another account, a fork, or a diff that cannot be read
-        if not re.search(r"(?m)^diff --git .*\bb/engine/", diff):
+        if not re.search(r"(?m)^diff --git \"?a/engine/", diff):
             continue
         marker = f"reviewed-{int(pr['number'])}-{change_id(diff)}"
         if not artifacts(marker):
