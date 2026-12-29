@@ -24,6 +24,17 @@ Adding the `ai-review` label starts a credential-free context job. The credentia
 
 `.github/workflows/engine-evals-live.yml` checks out `github.sha` and refuses to run unless `github.ref` is `refs/heads/main`. Pull-request evals live in `engine-evals.yml`. That workflow has no environment or secret reference and runs only the deterministic self-test and the structured-error contract.
 
+## `red-team-review`
+
+- Add `CLAUDE_CODE_OAUTH_TOKEN` as an environment secret. Do not define it for the repository or the organization.
+- Restrict deployment branches to `main` only. Do not allow tags or arbitrary branches.
+- Disable administrator bypass.
+- No reviewer is needed. The workflow starts by hand and publishes nothing except an optional comment.
+
+Create the environment before the first run: GitHub creates a missing one with no protection.
+
+`.github/workflows/red-team-trial.yml` reads one pull request by the maintainer as text and never checks it out. The job with the token has a read-only GitHub token, and the model gets no tools. A separate job posts the result.
+
 After setup, remove any repository or organization copy of `ANTHROPIC_API_KEY`. Then verify both environments' deployment history and protection rules in the GitHub settings UI.
 
 ## Required merge checks

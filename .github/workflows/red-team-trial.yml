@@ -1,0 +1,183 @@
+name: red-team-trial
+
+# A trial of an automatic review on one pull request, started by hand. It is
+# advice: it is not a required check, and no rule or script counts it as a
+# review.
+#
+# It runs the version on `main` and never checks out the pull request. The diff
+# and the changed files are read through the API as text. Only the `review` job
+# holds the model token. That job has a read-only GitHub token, and the model
+# gets no tools, so text in a pull request has nothing to run or read with.
+# See .github/SECURITY_ENVIRONMENTS.md, `red-team-review`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      head:
+        description: Full commit SHA in that pull request. Empty means its newest commit
+        required: false
+        default: ""
+        type: string
+      model:
+        description: Reviewer
+        required: true
+        default: opus
+        type: choice
+        options: [opus, fable]
+      comment:
+        description: Post the result on the pull request. Off shows it in the run summary only
+        required: true
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: red-team-trial-${{ inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect the change as text
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the trial's own script
+        run: python3 -m unittest discover -s scripts/red_team
+
+      - name: Collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD: ${{ inputs.head }}
+        run: python3 -I scripts/red_team/red_team.py collect --pr "$PR" --head "$HEAD" --out input.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input
+          path: input.json
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  review:
+    name: Review
+    needs: collect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: red-team-review
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No npm cache here: this job holds the model token.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install the pinned review tool
+        working-directory: scripts/red_team
+        run: npm ci
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: input
+          path: ${{ runner.temp }}/in
+
+      # Runs in an empty folder with no tools, settings, plugins or servers.
+      - name: Review
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODEL: ${{ inputs.model }}
+          ENABLE_CLAUDEAI_MCP_SERVERS: "false"
+        run: |
+          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "::error::CLAUDE_CODE_OAUTH_TOKEN is not set in the red-team-review environment"
+            exit 1
+          fi
+          tool="$GITHUB_WORKSPACE/scripts/red_team"
+          cat "$tool/prompt.md" "$GITHUB_WORKSPACE/AGENT_REVIEW.md" > "$RUNNER_TEMP/system.md"
+          python3 -I "$tool/red_team.py" prompt --in "$RUNNER_TEMP/in/input.json" --out "$RUNNER_TEMP/prompt.txt"
+          schema="$(python3 -I "$tool/red_team.py" schema)"
+          mkdir "$RUNNER_TEMP/empty"
+          cd "$RUNNER_TEMP/empty"
+          "$tool/node_modules/.bin/claude" -p \
+            --model "$MODEL" \
+            --effort high \
+            --tools "" \
+            --strict-mcp-config \
+            --disallowedTools "mcp__*" \
+            --setting-sources "" \
+            --no-session-persistence \
+            --output-format json \
+            --system-prompt-file "$RUNNER_TEMP/system.md" \
+            --json-schema "$schema" \
+            < "$RUNNER_TEMP/prompt.txt" > "$RUNNER_TEMP/raw.json"
+          # Artifacts of a public repository are public: keep only the verdict.
+          python3 -I "$tool/red_team.py" verdict --result "$RUNNER_TEMP/raw.json" --out "$RUNNER_TEMP/result.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  report:
+    name: Report
+    needs: [collect, review]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: input
+          path: ${{ runner.temp }}/in
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: result
+          path: ${{ runner.temp }}/out
+
+      - name: Write the report
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          python3 -I scripts/red_team/red_team.py report \
+            --in "$RUNNER_TEMP/in/input.json" \
+            --result "$RUNNER_TEMP/out/result.json" \
+            --model "$MODEL" > "$RUNNER_TEMP/report.md"
+          GATE_MODE=text PR_TITLE="" PR_BODY="$(cat "$RUNNER_TEMP/report.md")" bash scripts/attribution_gate.sh
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on the pull request
+        if: inputs.comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/report.md"
