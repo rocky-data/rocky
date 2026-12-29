@@ -236,8 +236,12 @@ impl SqlDialect for SparkDialect {
         partition_cols: &[std::sync::Arc<str>],
         source_sql: &str,
     ) -> String {
-        let cols = partition_cols.join(", ");
-        let on = partition_cols
+        let quoted: Vec<String> = partition_cols
+            .iter()
+            .map(|c| self.bare_column_identifier(c))
+            .collect();
+        let cols = quoted.join(", ");
+        let on = quoted
             .iter()
             .map(|c| format!("t.{c} = s.{c}"))
             .collect::<Vec<_>>()
@@ -361,12 +365,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250' OR `_loaded_at` IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -428,7 +432,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             sql,
-            "MERGE INTO c.s.t AS t\nUSING (\nSELECT * FROM src\n) AS s\nON t.id = s.id\n\
+            "MERGE INTO c.s.t AS t\nUSING (\nSELECT * FROM src\n) AS s\nON t.`id` = s.`id`\n\
              WHEN MATCHED THEN UPDATE SET *\nWHEN NOT MATCHED THEN INSERT *"
         );
         let explicit = d()
@@ -440,11 +444,11 @@ mod tests {
             )
             .unwrap();
         assert!(
-            explicit.contains("ON t.id = s.id AND t.day = s.day"),
+            explicit.contains("ON t.`id` = s.`id` AND t.`day` = s.`day`"),
             "{explicit}"
         );
         assert!(
-            explicit.contains("UPDATE SET t.amount = s.amount"),
+            explicit.contains("UPDATE SET t.`amount` = s.`amount`"),
             "{explicit}"
         );
         assert!(
@@ -491,8 +495,8 @@ mod tests {
         assert_eq!(
             sql,
             "MERGE INTO c.s.t AS t\n\
-             USING (SELECT DISTINCT day, region FROM (SELECT * FROM src) AS _rocky_incoming) AS s\n\
-             ON t.day = s.day AND t.region = s.region\n\
+             USING (SELECT DISTINCT `day`, `region` FROM (SELECT * FROM src) AS _rocky_incoming) AS s\n\
+             ON t.`day` = s.`day` AND t.`region` = s.`region`\n\
              WHEN MATCHED THEN DELETE"
         );
         assert!(!sql.contains(" IN ("), "{sql}");
@@ -563,7 +567,7 @@ mod tests {
         );
         assert_eq!(
             d().watermark_where("ts", None).unwrap(),
-            "WHERE ts > TIMESTAMP '1970-01-01 00:00:00'"
+            "WHERE `ts` > TIMESTAMP '1970-01-01 00:00:00'"
         );
     }
 
@@ -577,7 +581,7 @@ mod tests {
         assert_eq!(
             d().select_clause(&ColumnSelection::Explicit(vec!["a".into()]), &[])
                 .unwrap(),
-            "SELECT a"
+            "SELECT `a`"
         );
     }
 

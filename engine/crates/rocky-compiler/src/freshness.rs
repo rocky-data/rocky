@@ -72,7 +72,7 @@ pub fn check_source_freshness(
             continue;
         };
         let field = &freshness.loaded_at_field;
-        match columns.iter().find(|c| c.name.eq_ignore_ascii_case(field)) {
+        match column_named(columns, field) {
             None => diagnostics.push(
                 Diagnostic::warning(
                     W050,
@@ -133,7 +133,7 @@ pub fn check_model_freshness(
         let Some(cols) = typed_models.get(name) else {
             continue;
         };
-        match cols.iter().find(|c| c.name.eq_ignore_ascii_case(column)) {
+        match column_named(cols, column) {
             Some(col) => {
                 if let Some(d) = non_temporal_warning(name, "time_column", column, &col.data_type) {
                     diagnostics.push(d);
@@ -217,6 +217,15 @@ fn non_temporal_warning(
              `runtime_error` when MAX(column) does not read as a timestamp",
         ),
     )
+}
+
+/// The column called `name`: the one spelled the same first, since ClickHouse
+/// can hold `ts` and `TS` side by side (#3264), then ignoring case.
+fn column_named<'a>(columns: &'a [TypedColumn], name: &str) -> Option<&'a TypedColumn> {
+    columns
+        .iter()
+        .find(|c| c.name == name)
+        .or_else(|| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
 }
 
 #[cfg(test)]
@@ -303,6 +312,18 @@ mod tests {
         );
         assert_eq!(codes(&d), vec![W050]);
         assert!(!d[0].is_error());
+    }
+
+    /// The type checked is that of the column spelled as declared (#3264).
+    #[test]
+    fn a_case_twin_does_not_lend_its_type() {
+        let twins = schemas(&[("ts", RockyType::String), ("TS", RockyType::Timestamp)]);
+        let columns = twins.values().next().unwrap();
+        let ty = |name| column_named(columns, name).map(|c| c.data_type.clone());
+        assert_eq!(ty("ts"), Some(RockyType::String));
+        assert_eq!(ty("TS"), Some(RockyType::Timestamp));
+        assert_eq!(ty("Ts"), Some(RockyType::String));
+        assert_eq!(ty("n"), None);
     }
 
     #[test]

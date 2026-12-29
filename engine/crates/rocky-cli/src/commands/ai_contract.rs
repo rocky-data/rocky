@@ -21,8 +21,10 @@ use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
 use rocky_compiler::types::TypedColumn;
 use rocky_core::models::{Model, StrategyConfig};
 use rocky_core::redacted::RedactedString;
+use rocky_core::staged_file::StagedFile;
 use rocky_core::traits::WarehouseAdapter;
 
+use super::run::source_reads;
 use crate::output::{AiContractColumnProfile, AiContractOutput, print_json};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -173,8 +175,8 @@ pub struct LiveLeafSchemas {
 /// The tables the project's models read that no model writes: the leaves
 /// whose column types only the warehouse (or the schema cache) can supply.
 ///
-/// Reads come from `rocky_sql::lineage::referenced_tables`, which lowercases
-/// them. A one-part name is a model reference (or unresolvable without a
+/// Reads are lower-cased, except for a model whose warehouse matches names by
+/// exact spelling (see `source_reads`). A one-part name is a model reference (or unresolvable without a
 /// default schema) and is skipped. A two- or three-part name that matches a
 /// model's own `schema.table` target is that model, not a leaf, and is
 /// skipped too, the same rule as the `E045` missing-table check.
@@ -186,23 +188,20 @@ pub fn leaf_source_reads(
     scope: &HashSet<String>,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> BTreeSet<String> {
-    let written: HashSet<String> = models
+    let spelled: HashSet<String> = models
         .iter()
-        .map(|m| {
-            format!(
-                "{}.{}",
-                m.config.target.schema.to_lowercase(),
-                m.config.target.table.to_lowercase()
-            )
-        })
+        .map(|m| format!("{}.{}", m.config.target.schema, m.config.target.table))
         .collect();
+    let written: HashSet<String> = spelled.iter().map(|t| t.to_lowercase()).collect();
     let mut leaves = BTreeSet::new();
     for model in models.iter().filter(|m| scope.contains(&m.config.name)) {
-        let Ok(reads) = rocky_sql::lineage::referenced_tables_with(
-            &model.sql,
-            target_dialects.parse_dialect(&model.config.name),
-        ) else {
+        let Ok(reads) = source_reads(&model.sql, target_dialects, &model.config.name) else {
             continue;
+        };
+        let written = if target_dialects.matches_names_exactly(&model.config.name) {
+            &spelled
+        } else {
+            &written
         };
         for read in reads {
             let parts: Vec<&str> = read.split('.').collect();
@@ -243,9 +242,7 @@ pub async fn describe_leaf_sources(
 ) -> LiveLeafSchemas {
     let mut out = LiveLeafSchemas::default();
     // `adapter` is the warehouse these models run on.
-    let target =
-        rocky_compiler::operand_check::OperandDialect::from_adapter_type(adapter.dialect().name());
-    let target_dialects = rocky_compiler::operand_check::TargetDialects::uniform(target.into());
+    let target_dialects = adapter_dialects(adapter);
     for read in leaf_source_reads(models, scope, &target_dialects) {
         let parts: Vec<&str> = read.split('.').collect();
         let (catalog, schema, table) = match parts.as_slice() {
@@ -277,6 +274,24 @@ pub async fn describe_leaf_sources(
         }
     }
     out
+}
+
+/// The dialects of a project that runs on `adapter` alone. ClickHouse is named,
+/// although there are no type rules for it, so that its names are matched by
+/// exact spelling.
+fn adapter_dialects(
+    adapter: &dyn WarehouseAdapter,
+) -> rocky_compiler::operand_check::TargetDialects {
+    use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+    let name = adapter.dialect().name();
+    TargetDialects::uniform(if name.eq_ignore_ascii_case("clickhouse") {
+        OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec![name.to_string()],
+        }
+    } else {
+        OperandDialect::from_adapter_type(name).into()
+    })
 }
 
 /// The models whose leaf reads a live describe for `model_name` may type:
@@ -562,9 +577,10 @@ pub(crate) async fn prepare_table_query(
 /// the target gets. Rocky did not create a source table, so its ref must
 /// resolve the way the model's own SQL names it: `ground_table_ref` leaves it
 /// unquoted on the dialects that fold case (Snowflake), where a quoted
-/// lowercase name would miss an uppercase table. The SQL parser also
-/// lowercases the names it returns. A candidate whose name the dialect
-/// refuses is skipped.
+/// lowercase name would miss an uppercase table. The names read from the SQL
+/// are lowercased, except on a warehouse that matches names by exact spelling
+/// (see `source_reads`). A candidate whose name the dialect refuses is
+/// skipped.
 async fn first_existing_source(
     adapter: &dyn WarehouseAdapter,
     model: &rocky_core::models::Model,
@@ -582,14 +598,11 @@ async fn first_existing_source(
             return Some((r, sql_ref));
         }
     }
-    // SQL-extracted fallback. `referenced_tables` returns lowercased
-    // `schema.table` or three-part names; unqualified names (no dot) can't be
-    // resolved without a default schema, so we skip them.
-    let refs = rocky_sql::lineage::referenced_tables_with(
-        &model.sql,
-        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(adapter.dialect().name()),
-    )
-    .ok()?;
+    // SQL-extracted fallback: `schema.table` or three-part names; unqualified
+    // names (no dot) can't be resolved without a default schema, so we skip
+    // them.
+    let dialects = adapter_dialects(adapter);
+    let refs = source_reads(&model.sql, &dialects, &model.config.name).ok()?;
     for name in refs {
         let parts: Vec<&str> = name.split('.').collect();
         let table_ref = match parts.as_slice() {
@@ -696,6 +709,7 @@ pub async fn profile_column(
     let with_data = values == CellValues::Included;
     let col = rocky_sql::validation::validate_identifier(&typed_col.name)
         .map_err(|e| anyhow::anyhow!("invalid column identifier: {e}"))?;
+    let col = adapter.dialect().bare_column_identifier(col);
 
     // Aggregate STATISTICS only — counts, not row values. These are computed
     // on every path. MIN/MAX (which are real cell values) are only selected
@@ -802,7 +816,7 @@ pub async fn run_ai_contract(
 
     // Refuse a save that has nowhere to go before the table is profiled and
     // before any LLM token is spent.
-    if save && !has_own_file(model) {
+    if save && !model.has_own_file() {
         anyhow::bail!(
             "`--save` cannot save drafts for '{model_name}': it has no `.sql` or `.rocky` file \
                  of its own ({} declares it). {}",
@@ -1095,19 +1109,6 @@ pub fn no_table_reason(model: &Model) -> Option<String> {
     })
 }
 
-/// Whether `model` comes from a `.sql` or `.rocky` file, so that the files
-/// beside it are its own contract and sidecar.
-///
-/// The view Rocky adds for a versioned model's bare name does not: its
-/// `file_path` is the version declaration. That file has the name a sidecar
-/// would have, and it refuses `[[tests]]`.
-fn has_own_file(model: &Model) -> bool {
-    model
-        .file_path
-        .extension()
-        .is_some_and(|e| e == "sql" || e == "rocky")
-}
-
 /// Where the drafts for a versioned model's bare name belong, or `None` when
 /// `model` is not one.
 fn version_alias_note(model: &Model) -> Option<String> {
@@ -1152,7 +1153,7 @@ struct SavedDrafts {
 /// sidecar.
 ///
 /// Both paths come from the model file, because that is where the loaders
-/// look ([`has_own_file`] must hold): a contract named for a model whose file
+/// look ([`Model::has_own_file`] must hold): a contract named for a model whose file
 /// has another name, or left at the top of the models directory for a model in
 /// a subdirectory, is never read.
 ///
@@ -1209,64 +1210,12 @@ fn save_drafts(
     Ok(out)
 }
 
-/// The full new content of a file, under a temporary name beside it. Dropping
-/// it removes the temporary file and leaves the destination alone.
-struct StagedFile {
-    temp: tempfile::NamedTempFile,
-    dest: PathBuf,
-}
-
-impl StagedFile {
-    /// Write `bytes` for `path`. A link is followed, and a file that exists
-    /// keeps its permissions and must be writable: replacing a file needs only
-    /// a writable directory, so a read-only file would otherwise be replaced.
-    fn new(path: &Path, bytes: &[u8]) -> std::io::Result<Self> {
-        use std::io::Write as _;
-
-        let mut builder = tempfile::Builder::new();
-        // The mode of a plain new file. The umask still applies.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let (dest, permissions) = if rocky_core::path_presence::entry_is_present(path) {
-            let dest = std::fs::canonicalize(path)?;
-            let file = std::fs::OpenOptions::new().write(true).open(&dest)?;
-            (dest, Some(file.metadata()?.permissions()))
-        } else {
-            (path.to_path_buf(), None)
-        };
-        let dir = match dest.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let name = dest.file_name().unwrap_or_default().to_string_lossy();
-        let mut temp = builder
-            .prefix(&format!(".{name}."))
-            .suffix(".tmp")
-            .tempfile_in(dir)?;
-        temp.write_all(bytes)?;
-        if let Some(permissions) = permissions {
-            temp.as_file().set_permissions(permissions)?;
-        }
-        temp.as_file().sync_all()?;
-        Ok(Self { temp, dest })
-    }
-
-    /// Rename the staged content over its destination.
-    fn publish(self) -> std::io::Result<()> {
-        self.temp.persist(&self.dest).map_err(|e| e.error)?;
-        Ok(())
-    }
-}
-
 /// Publish the contract, then the sidecar. When the second rename fails, the
 /// contract is put back from a copy staged before the first one, so putting it
 /// back needs no disk space.
 fn publish_both(contract: StagedFile, sidecar: StagedFile) -> Result<()> {
-    let contract_path = contract.dest.clone();
-    let sidecar_path = sidecar.dest.clone();
+    let contract_path = contract.dest().to_path_buf();
+    let sidecar_path = sidecar.dest().to_path_buf();
     let prior = match std::fs::read(&contract_path) {
         Ok(bytes) => Some(StagedFile::new(&contract_path, &bytes).with_context(|| {
             format!(
@@ -1388,43 +1337,6 @@ mod tests {
         }
     }
 
-    /// Replacing a file by rename must not change what the file is: its mode,
-    /// a link to it, or that it is read-only.
-    #[cfg(unix)]
-    #[test]
-    fn a_staged_file_keeps_the_mode_and_the_link_and_respects_read_only() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let tmp = tempfile::tempdir().unwrap();
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let set = |p: &Path, m| {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
-        };
-
-        let real = tmp.path().join("real.toml");
-        std::fs::write(&real, "old").unwrap();
-        set(&real, 0o640);
-        let link = tmp.path().join("m.toml");
-        std::os::unix::fs::symlink("real.toml", &link).unwrap();
-        StagedFile::new(&link, b"new").unwrap().publish().unwrap();
-        assert!(link.symlink_metadata().unwrap().is_symlink());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
-        assert_eq!(mode(&real), 0o640);
-
-        // A new file gets the mode a plain write gives.
-        let plain = tmp.path().join("plain");
-        std::fs::write(&plain, "x").unwrap();
-        let fresh = tmp.path().join("fresh");
-        StagedFile::new(&fresh, b"x").unwrap().publish().unwrap();
-        assert_eq!(mode(&fresh), mode(&plain));
-
-        set(&real, 0o440);
-        // Root may write a read-only file.
-        if std::fs::OpenOptions::new().write(true).open(&real).is_err() {
-            assert!(StagedFile::new(&link, b"newer").is_err());
-            assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
-        }
-    }
-
     #[test]
     fn as_u64_handles_number_and_string() {
         assert_eq!(as_u64(&serde_json::json!(42)), Some(42));
@@ -1534,6 +1446,51 @@ mod tests {
         assert!(dialect_table_ref(&wh, &hostile).is_err());
     }
 
+    /// #3273: on ClickHouse `Main.Orders` is not the table the model writing
+    /// `main.orders` builds, so it is a leaf, described as the SQL spells it.
+    #[tokio::test]
+    async fn clickhouse_leaf_reads_keep_their_spelling() {
+        struct Ch(rocky_clickhouse::ClickHouseDialect);
+
+        #[async_trait::async_trait]
+        impl WarehouseAdapter for Ch {
+            fn dialect(&self) -> &dyn SqlDialect {
+                &self.0
+            }
+            async fn execute_statement(&self, _: &str) -> AdapterResult<()> {
+                unreachable!("a describe writes nothing")
+            }
+            async fn execute_query(&self, _: &str) -> AdapterResult<QueryResult> {
+                unreachable!("a describe runs no query")
+            }
+            async fn describe_table(&self, _: &TableRef) -> AdapterResult<Vec<ColumnInfo>> {
+                Ok(vec![ColumnInfo {
+                    name: "id".to_string(),
+                    data_type: "BIGINT".to_string(),
+                    nullable: false,
+                }])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let model = |name: &str, sql: &str| {
+            let sql_path = dir.path().join(format!("{name}.sql"));
+            let toml = dir.path().join(format!("{name}.toml"));
+            std::fs::write(&sql_path, sql).unwrap();
+            std::fs::write(&toml, "[target]\ncatalog = \"c\"\nschema = \"main\"\n").unwrap();
+            rocky_core::models::load_model_pair(&sql_path, &toml, None).unwrap()
+        };
+        let models = [
+            model("orders", "SELECT 1 AS id"),
+            model("reader", "SELECT id FROM Main.Orders"),
+        ];
+        let scope = models.iter().map(|m| m.config.name.clone()).collect();
+
+        let live =
+            describe_leaf_sources(&Ch(rocky_clickhouse::ClickHouseDialect), &models, &scope).await;
+        assert_eq!(live.schemas.keys().collect::<Vec<_>>(), vec!["Main.Orders"]);
+    }
+
     /// The source fallback gives a declared `[[sources]]` entry and a name
     /// parsed from the SQL the dialect's unquoted grounding ref, not the
     /// quoted target ref. Tables that do not exist are skipped.
@@ -1609,8 +1566,8 @@ adapter = "warehouse"
 
     /// A `WarehouseAdapter` that records every SQL string passed to
     /// `execute_query` and replies with a fixed three-column count row. Only
-    /// `execute_query` is exercised by `profile_column`; the other trait
-    /// methods are never called on this path and panic if they are.
+    /// `execute_query` and `dialect` are used by `profile_column`; the other
+    /// trait methods are never called on this path and panic if they are.
     struct RecordingAdapter {
         queries: Mutex<Vec<String>>,
     }
@@ -1629,7 +1586,7 @@ adapter = "warehouse"
     #[async_trait::async_trait]
     impl WarehouseAdapter for RecordingAdapter {
         fn dialect(&self) -> &dyn SqlDialect {
-            unimplemented!("profile_column never calls dialect()")
+            &rocky_databricks::dialect::DatabricksSqlDialect
         }
         async fn execute_statement(&self, _sql: &str) -> AdapterResult<()> {
             unimplemented!("profile_column never calls execute_statement()")

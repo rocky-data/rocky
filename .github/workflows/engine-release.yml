@@ -14,6 +14,10 @@ name: engine-release
 # concurrent `install.sh` — a user's, or another PR's smoke job — resolved
 # `engine-v<new>` and 404'd on the not-yet-uploaded archive.
 #
+# Nothing is public before the `image` job, which runs in the `release`
+# environment and waits there for approval. `publish` needs `image`, so one
+# approval covers both.
+#
 # scripts/release.sh remains as a local-build hotfix fallback.
 
 on:
@@ -274,7 +278,8 @@ jobs:
 
   # Publish one container image per release to GHCR, from the two Linux
   # archives the matrix attached. Nothing is compiled here, so the image is the
-  # release, bit for bit (engine/Dockerfile). Ordered after `build` and before
+  # release, bit for bit (engine/Dockerfile). Ordered after `build` and
+  # `checksums`, so approval is asked for a finished draft, and before
   # `publish`, so a release never goes live without its image — the same
   # fail-closed rule as `checksums`: an image failure leaves the draft
   # unpublished, and a re-run of this job publishes it.
@@ -290,8 +295,9 @@ jobs:
   # assets, `packages: write` is the push. No other job can reach GHCR.
   image:
     name: Publish container image
-    needs: [ensure-release, build]
+    needs: [ensure-release, build, checksums]
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
       packages: write
@@ -412,7 +418,8 @@ jobs:
   # Depends on `checksums` as well as `build` so checksums.txt is in place
   # before anyone can resolve the release — install.sh fetches it to verify
   # the download. Depends on `image` so the image exists before the version
-  # is resolvable at all.
+  # is resolvable at all, and so this job cannot start before the approval
+  # that `image` waits for.
   #
   # `--latest` here rather than at creation: the engine binary owns the repo's
   # "Latest" badge, and asserting it at publish time also settles the ordering
@@ -495,6 +502,8 @@ jobs:
   ui:
     name: Build the browser UI
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: engine/ui

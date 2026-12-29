@@ -88,6 +88,7 @@ pub mod source;
 pub mod source_freshness;
 pub mod source_sync;
 pub mod sql_gen;
+pub mod staged_file;
 pub mod state;
 pub mod state_sync;
 pub mod statement_cancel;

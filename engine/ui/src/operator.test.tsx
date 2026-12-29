@@ -32,15 +32,25 @@ function job(kind: JobKind, state: JobStatus["state"], extra: Partial<JobStatus>
 }
 
 /** A job client that records submissions and answers each status read in turn. */
+/**
+ * An answer that arrives in a later task, as an HTTP reply does. A fake that
+ * answers in microtasks can end a job before React has run the effects of a
+ * page that just loaded. `useJob` listens for the end in one of those effects,
+ * so the page would never read again what the job changed.
+ */
+function reply<T>(value: T): Promise<T> {
+  return new Promise((resolve) => setTimeout(() => resolve(value), 0));
+}
+
 function fakeJobs(statuses: JobStatus[] = [job("run", "succeeded")]) {
   const submitted: { kind: JobKind; body: Record<string, unknown> }[] = [];
   let read = 0;
   const client: JobClient = {
     submit: vi.fn(async (kind, body) => {
       submitted.push({ kind, body });
-      return { job_id: "job_1" };
+      return reply({ job_id: "job_1" });
     }),
-    status: vi.fn(async () => statuses[Math.min(read++, statuses.length - 1)]),
+    status: vi.fn(() => reply(statuses[Math.min(read++, statuses.length - 1)])),
     cancel: vi.fn(async (jobId: string) => ({ job_id: jobId, signal: "terminate" as const, terminates_delivered: 1 })),
   };
   return { client, submitted };
@@ -251,7 +261,7 @@ describe("Approve change and Apply change on the change page", () => {
     const onApproved = client.status as ReturnType<typeof vi.fn>;
     onApproved.mockImplementation(async () => {
       approved = true;
-      return job("approve", "succeeded");
+      return reply(job("approve", "succeeded"));
     });
     render(
       <WriteAccessProvider value={OPERATOR}>

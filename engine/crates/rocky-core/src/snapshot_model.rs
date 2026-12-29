@@ -321,10 +321,10 @@ fn new_version_metadata(
 /// version. The caller wraps it in the dialect's non-replacing
 /// `CREATE TABLE ... AS` (honoring any lakehouse format).
 ///
-/// Key and `updated_at` references use the configured names unquoted (they
-/// are validated identifiers): the column list is not known before the
-/// target exists, and an unquoted name resolves the way the model's own
-/// unquoted projection did.
+/// Key and `updated_at` references quote the configured names with
+/// [`SqlDialect::bare_column_identifier`]: the column list is not known before
+/// the target exists, and that form resolves the way the model's own unquoted
+/// projection did, reserved words included.
 pub fn generate_snapshot_bootstrap_select(
     spec: &SnapshotSpec,
     model_sql: &str,
@@ -337,10 +337,14 @@ pub fn generate_snapshot_bootstrap_select(
     let keys = spec
         .unique_key
         .iter()
-        .map(|k| validated(k).map(str::to_string))
+        .map(|k| validated(k).map(|k| dialect.bare_column_identifier(k)))
         .collect::<Result<Vec<_>, _>>()?;
-    let updated_at = spec.change.version_column().map(validated).transpose()?;
-    let valid_from = version_timestamp("source", updated_at, &now);
+    let updated_at = spec
+        .change
+        .version_column()
+        .map(|u| validated(u).map(|u| dialect.bare_column_identifier(u)))
+        .transpose()?;
+    let valid_from = version_timestamp("source", updated_at.as_deref(), &now);
     let meta = new_version_metadata(
         spec,
         dialect,
@@ -901,10 +905,10 @@ mod tests {
             now(),
         )
         .unwrap();
-        assert!(sql.starts_with("SELECT source.*, CAST(source.updated_at AS TIMESTAMP) AS \"valid_from\", CAST(NULL AS TIMESTAMP) AS \"valid_to\", TRUE AS \"is_current\", md5("), "{sql}");
+        assert!(sql.starts_with("SELECT source.*, CAST(source.\"updated_at\" AS TIMESTAMP) AS \"valid_from\", CAST(NULL AS TIMESTAMP) AS \"valid_to\", TRUE AS \"is_current\", md5("), "{sql}");
         assert!(
             sql.ends_with(
-                "FROM (\nSELECT id, name, updated_at FROM raw.customers\n) AS source\nWHERE source.id IS NOT NULL"
+                "FROM (\nSELECT id, name, updated_at FROM raw.customers\n) AS source\nWHERE source.\"id\" IS NOT NULL"
             ),
             "{sql}"
         );

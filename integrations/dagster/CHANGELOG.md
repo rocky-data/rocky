@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When an asset group runs several filters and a later `rocky run` raises, the step now reports the materializations and checks of the filters that finished, then fails with the original error. Before, they were lost, so Dagster showed nothing for tables that were built.
+- With `satisfy_empty_outputs`, a run that stopped early (a raised error or a quota breach) no longer stamps a zero-row materialization for tables it never reached. Only tables the engine reported as pruned get one.
+
 ## [1.75.0] — 2026-12-01
 
 Pairs with engine 1.97.0. Needs `rocky-sdk>=0.35.0`, so the floor rises from `0.29.0`.

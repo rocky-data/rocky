@@ -141,6 +141,25 @@ describe("runRocky", () => {
     expect(killSpy).toHaveBeenCalledWith("SIGTERM");
   });
 
+  it.each([
+    ["the caller aborts", true],
+    ["the process dies without an abort", false],
+  ])("sets cancelled correctly when %s", async (_name, abort) => {
+    let storedCallback: ExecCallback | undefined;
+    execFileMock.mockImplementationOnce(
+      (_cmd: string, _args: string[], _opts: unknown, cb: ExecCallback) => {
+        storedCallback = cb;
+        return { kill: vi.fn() };
+      },
+    );
+
+    const controller = new AbortController();
+    const promise = runRocky(["plan"], { signal: controller.signal });
+    if (abort) controller.abort();
+    storedCallback!(new Error("SIGTERM"), "", "");
+    await expect(promise).rejects.toMatchObject({ cancelled: abort });
+  });
+
   it("removes the abort listener after the command completes successfully", async () => {
     const killSpy = vi.fn();
     let storedCallback: ExecCallback | undefined;

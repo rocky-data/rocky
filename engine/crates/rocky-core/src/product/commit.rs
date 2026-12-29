@@ -43,7 +43,7 @@
 //!                                 file created — not the
 //!                                 same thing as refusal)
 //!   symlink at an EXISTING leaf   refused (O_NOFOLLOW      pre-check only
-//!     (in-place write; the        on the open)             (O_NOFOLLOW is
+//!     (replacing write; the       on the open)             (O_NOFOLLOW is
 //!      backup / sidecar read)                              a unix flag)
 //!   hardlink at an EXISTING leaf  refused on the opened    not checked
 //!                                 DESCRIPTOR (nlink > 1)   (see below)
@@ -74,7 +74,7 @@
 //!
 //! Stated residuals, accepted under the v0 same-machine threat posture.
 //! Every leaf the protocol WRITES is guarded at the OPEN —
-//! O_EXCL on each create (portable), `O_NOFOLLOW` on an in-place write
+//! O_EXCL on each create (portable), `O_NOFOLLOW` on a replacing write
 //! (unix) — and so is every read whose bytes go on to LAND somewhere: the
 //! `.ff-prev` backup source, Phase B's sidecar read, the draft rollback
 //! snapshot. Those two carry a link-count check on the descriptor as well,
@@ -135,9 +135,9 @@
 //! That link-count check exists because a HARDLINK needs no timing at
 //! all. A second name for one inode IS an ordinary regular file, so every
 //! path-based check reports it correctly and passes, and `O_NOFOLLOW` has
-//! no link to refuse. Truncating one name truncates the other; reading
+//! no link to refuse. Writing one name in place writes the other; reading
 //! one name reads the other's bytes. The two helpers that act on a file
-//! they did not create — [`write_no_follow`] (truncate in place) and the
+//! they did not create — [`write_no_follow`] (replace by rename) and the
 //! backing `read_no_follow` (the `.ff-prev` backup source, Phase B's
 //! sidecar read, the draft rollback snapshot) — therefore `fstat` their
 //! own descriptor and refuse `nlink > 1`, on unix. The O_EXCL create helpers are
@@ -604,70 +604,70 @@ fn refuse_hard_linked(
     Ok(())
 }
 
-/// Write `bytes` to `path` in place, refusing to follow a symlink at the
-/// leaf.
+/// Replace `path` with `bytes`, refusing to follow a symlink at the leaf.
 ///
 /// The counterpart of [`write_new_no_follow`] for a file the caller MEANS
 /// to overwrite — an existing model's SQL or sidecar under a redraft. The
-/// file is truncated in place (same inode, same mode) or created when
-/// absent, so a legitimate overwrite keeps the semantics of
-/// `std::fs::write`. What changes is the leaf: on unix the open carries
-/// `O_NOFOLLOW`, so a link swapped in AFTER a path-based pre-check fails
-/// (`ELOOP`) instead of being written through to its target, and
-/// `O_NONBLOCK`, so a FIFO swapped in cannot park the open waiting for a
-/// reader. The regular-file check is on the DESCRIPTOR — the thing already
-/// opened cannot be swapped underneath it — so a FIFO, socket, or device is
-/// refused before a byte is written.
+/// bytes go to a temporary file beside the target that is renamed into place
+/// ([`crate::staged_file::StagedFile`]), so a failed write, a full disk
+/// included, leaves the old content whole (#3234). An existing file keeps its
+/// mode, and an absent one is created.
+///
+/// An existing target is opened first, for its checks. On unix the open
+/// carries `O_NOFOLLOW`, so a symlink at the leaf is refused (`ELOOP`), and
+/// `O_NONBLOCK`, so a FIFO cannot park the open waiting for a reader. The
+/// regular-file check is on the DESCRIPTOR. A read-only file is refused by
+/// that open, although the rename alone would replace it.
 ///
 /// The descriptor is also refused when it is a HARDLINK
-/// (`refuse_hard_linked`): a second name for the same inode passes every
-/// path check and gives `O_NOFOLLOW` nothing to refuse, yet truncating one
-/// name truncates the other — an out-of-project write with no race to win.
+/// (`refuse_hard_linked`): a second name for the same inode says the file is
+/// not this project's alone. A link swapped in after these checks is
+/// replaced by the rename and never written through.
 ///
 /// Windows `OpenOptions` has no `O_NOFOLLOW` equivalent and stable Rust has
-/// no link count for a Windows handle, so there this is a plain
-/// create-or-truncate write and the caller's pre-check is the only leaf
-/// guard: the same stated gap as [`read_no_follow`], set out in the module
-/// header.
+/// no link count for a Windows handle, so there the caller's pre-check is the
+/// only guard that REFUSES a link: the same stated gap as [`read_no_follow`],
+/// set out in the module header.
 ///
 /// # Errors
 ///
-/// Any error from the open, the descriptor's metadata, the truncate, or the
-/// write; `InvalidInput` when what was opened is not a regular file, or (on
-/// unix) has more than one hard link.
+/// Any error from the open, the descriptor's metadata, or the staged write
+/// and rename; `InvalidInput` when what was opened is not a regular file, or
+/// (on unix) has more than one hard link.
 pub fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
-    // `truncate(false)`: the truncate happens below, once the descriptor is
-    // known to be a regular file.
-    options.write(true).create(true).truncate(false);
+    options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to write {} — not a regular file", path.display()),
-        ));
-    }
-    // Before `set_len` touches a byte: a hardlink is a regular file, so the
-    // check above passes it and `O_NOFOLLOW` has no link to refuse, but this
-    // truncate would land on every other name too. The `is_file` return just
-    // above is also why a directory's structural link count never gets here.
-    #[cfg(unix)]
-    refuse_hard_linked(
-        &file,
-        path,
-        "write",
-        "Writing here would write through to every other name, including one this project \
-         does not own.",
-    )?;
-    file.set_len(0)?;
-    file.write_all(bytes)
+    let permissions = match options.open(path) {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to write {} — not a regular file", path.display()),
+                ));
+            }
+            // A hardlink is a regular file, so the check above passes it and
+            // `O_NOFOLLOW` has no link to refuse. The `is_file` return is
+            // also why a directory's structural link count never gets here.
+            #[cfg(unix)]
+            refuse_hard_linked(
+                &file,
+                path,
+                "write",
+                "Writing here would split this file from its other names, including one this \
+                 project does not own.",
+            )?;
+            Some(metadata.permissions())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    crate::staged_file::StagedFile::at(path.to_path_buf(), permissions, bytes)?.publish()
 }
 
 /// The largest artifact read whole through the no-follow read helpers.
@@ -3652,13 +3652,12 @@ mod tests {
         );
     }
 
-    /// The in-place write keeps the file's identity: an existing regular
-    /// file is truncated and rewritten under the same inode and mode, and an
-    /// absent path is created. (`write_new_no_follow` unlinks and recreates;
-    /// a redraft of a user's own model must not.)
+    /// An existing regular file is replaced by a rename, not truncated in
+    /// place (#3234): a new inode under the same mode. An absent path is
+    /// created, and no temporary file is left behind.
     #[cfg(unix)]
     #[test]
-    fn write_no_follow_rewrites_an_existing_file_in_place_and_creates_an_absent_one() {
+    fn write_no_follow_replaces_an_existing_file_and_creates_an_absent_one() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3671,7 +3670,7 @@ mod tests {
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o640)).expect("chmod");
         let before = std::fs::metadata(&existing).expect("metadata");
 
-        write_no_follow(&existing, b"name = \"orders\"\n").expect("in-place write");
+        write_no_follow(&existing, b"name = \"orders\"\n").expect("replace");
 
         let after = std::fs::metadata(&existing).expect("metadata");
         assert_eq!(
@@ -3679,7 +3678,11 @@ mod tests {
             b"name = \"orders\"\n",
             "truncated to the new bytes, not appended"
         );
-        assert_eq!(after.ino(), before.ino(), "the same inode");
+        assert_ne!(
+            after.ino(),
+            before.ino(),
+            "renamed into place, never truncated"
+        );
         assert_eq!(after.mode() & 0o777, 0o640, "the same mode");
 
         let fresh = dir.path().join("fresh.sql");
@@ -3875,7 +3878,7 @@ mod tests {
         std::fs::hard_link(target, link).expect("hard link");
     }
 
-    /// The in-place write the MCP draft tools use (`draft_model`,
+    /// The replacing write the MCP draft tools use (`draft_model`,
     /// `draft_contract`, `draft_check`, `draft_metadata`, and the rollback
     /// restore) — the one genuine write-THROUGH vector in this surface.
     #[cfg(unix)]
@@ -3908,7 +3911,7 @@ mod tests {
         assert_eq!(
             std::fs::read(&inside).expect("still there"),
             b"a developer's private bytes outside the project",
-            "and the in-project name too — the refusal came before the truncate"
+            "and the in-project name too — the refusal came before the write"
         );
     }
 
@@ -4191,7 +4194,7 @@ mod tests {
         std::fs::write(&ordinary, b"name = \"orders\"\n").expect("write");
 
         write_no_follow(&ordinary, b"name = \"orders\"\nintent = \"draft\"\n")
-            .expect("an ordinary file writes in place");
+            .expect("an ordinary file is writable");
         assert_eq!(
             read_no_follow_bytes(&ordinary).expect("an ordinary file reads"),
             b"name = \"orders\"\nintent = \"draft\"\n",

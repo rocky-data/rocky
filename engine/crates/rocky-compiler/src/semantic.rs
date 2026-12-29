@@ -4,11 +4,15 @@
 //! semantic graph tracking which source columns flow through which models to
 //! which final outputs.
 
-use rocky_core::physical_edges::fold_identifier;
+use rocky_core::physical_edges::{fold_identifier, same_identifier, unquote_identifier};
 use rocky_sql::dialect::ParseDialect;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::operand_check::{OperandDialect, OperandTarget};
+use crate::typecheck::{DuckDbNames, every_target_is_duckdb};
+use crate::with_names::ColumnNames;
 use indexmap::IndexMap;
 use rocky_ir::ColumnInfo;
 pub use rocky_sql::lineage::LineageGap;
@@ -109,6 +113,17 @@ pub struct ModelSchema {
     /// listed in [`Self::columns`] for it. Read by `E075`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surrogate_key_repeats: Vec<String>,
+    /// Whether this model's warehouse matches names by exact spelling, so a
+    /// read reaches a model only when it is spelled as the model's target
+    /// (#3230). Set by the graph builder; not serialized.
+    #[serde(skip)]
+    pub exact_names: bool,
+    /// Whether each name in [`Self::columns`] was written quoted (#3262), kept
+    /// through a `SELECT *` over project models. A name that is absent has no
+    /// known quoting, such as one a star takes from a source table, a CTE or a
+    /// subquery. Read by `E075`. Not serialized.
+    #[serde(skip)]
+    pub name_quoting: HashMap<String, bool>,
     /// Models this model depends on.
     pub upstream: Vec<String>,
     /// Models that depend on this model.
@@ -116,8 +131,9 @@ pub struct ModelSchema {
     /// Natural language intent (from model config).
     pub intent: Option<String>,
     /// What each bare table read in this model's SQL reaches when it runs
-    /// (#2674), keyed by the read folded with
-    /// [`rocky_core::physical_edges::fold_identifier`], with the rule
+    /// (#2674), keyed by [`read_key`]: the read folded, or as spelled where
+    /// [`Self::exact_names`] is set. Look a read up with
+    /// [`Self::read_target`]. The rule is the one
     /// `resolve.rs` derives the DAG edge with (#1354). A `WITH` name the
     /// query reads is listed too, as [`ReadTarget::Local`], unless a table of
     /// that name is also read. Which of the two a read is follows the model's
@@ -135,6 +151,18 @@ pub struct ModelSchema {
     /// upstream models write. Not serialized.
     #[serde(skip)]
     pub possible_reads: HashSet<String>,
+}
+
+/// The key of a read in [`ModelSchema::reads`]: without its quotes, and
+/// lower-cased unless the reader's warehouse matches names by exact spelling
+/// (`exact`), where `Orders` and `orders` are two tables (#3230).
+#[must_use]
+pub fn read_key(read: &str, exact: bool) -> String {
+    if exact {
+        unquote_identifier(read)
+    } else {
+        fold_identifier(read)
+    }
 }
 
 /// What a bare name read in a model's SQL reaches when it runs (#2674).
@@ -210,19 +238,43 @@ impl ModelSchema {
         (!self.has_star || self.star_columns_complete) && self.unresolved_projections == 0
     }
 
-    /// Whether this model's lineage may be missing edges: a known gap, or
-    /// gaps that were never computed (`None`). Only `Some(vec![])` is
-    /// complete.
+    /// What the read spelled `read` reaches ([`Self::reads`]). `None` when it
+    /// is not listed, or the bindings were not computed.
+    ///
+    /// Where names match by exact spelling, a name listed only in another case
+    /// reaches no model: it is a `WITH` name if one of its spellings is, else
+    /// a table (#3230).
+    #[must_use]
+    pub fn read_target(&self, read: &str) -> Option<&ReadTarget> {
+        let reads = self.reads.as_ref()?;
+        let listed = reads.get(&read_key(read, self.exact_names));
+        if listed.is_some() || !self.exact_names {
+            return listed;
+        }
+        let folded = fold_identifier(read);
+        let mut in_another_case = reads
+            .iter()
+            .filter(|(key, _)| fold_identifier(key) == folded)
+            .map(|(_, target)| target)
+            .peekable();
+        in_another_case.peek()?;
+        if in_another_case.any(|target| *target == ReadTarget::Local) {
+            Some(&ReadTarget::Local)
+        } else {
+            Some(&ReadTarget::Table)
+        }
+    }
+
     /// What this model's bare read of `name`, a model's exact name, reaches
     /// when the SQL runs (#2674). A bare read is resolved by the table a
     /// model WRITES, not by its name (#1354), and `depends_on` orders a run
     /// without rewriting a read, so the name alone never says.
     #[must_use]
     pub fn named_read(&self, name: &str) -> NamedRead {
-        let Some(reads) = &self.reads else {
+        if self.reads.is_none() {
             return NamedRead::NotComputed;
-        };
-        match reads.get(&rocky_core::physical_edges::fold_identifier(name)) {
+        }
+        match self.read_target(name) {
             Some(ReadTarget::Model(model)) if model == name => NamedRead::ThatModel,
             Some(ReadTarget::Model(_)) => NamedRead::OtherModel,
             Some(ReadTarget::Table | ReadTarget::OwnTable) => NamedRead::Source,
@@ -233,7 +285,7 @@ impl ModelSchema {
 
     /// The model `name`'s bare read is bound to, of any name.
     pub(crate) fn bound_model(&self, name: &str) -> Option<&str> {
-        match self.reads.as_ref()?.get(&fold_identifier(name))? {
+        match self.read_target(name)? {
             ReadTarget::Model(model) => Some(model),
             ReadTarget::Table | ReadTarget::OwnTable | ReadTarget::Local => None,
         }
@@ -243,9 +295,7 @@ impl ModelSchema {
     /// bound to, the reader's own table included.
     pub(crate) fn reads_table(&self, name: &str) -> bool {
         matches!(
-            self.reads
-                .as_ref()
-                .and_then(|reads| reads.get(&fold_identifier(name))),
+            self.read_target(name),
             Some(ReadTarget::Table | ReadTarget::OwnTable)
         )
     }
@@ -261,6 +311,9 @@ impl ModelSchema {
         })
     }
 
+    /// Whether this model's lineage may be missing edges: a known gap, or
+    /// gaps that were never computed (`None`). Only `Some(vec![])` is
+    /// complete.
     #[must_use]
     pub fn lineage_is_incomplete(&self) -> bool {
         self.lineage_gaps
@@ -519,10 +572,10 @@ impl SemanticGraph {
         if read.contains('.') {
             return by_name();
         }
-        let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
+        let Some(schema) = self.models.get(reader) else {
             return by_name();
         };
-        match reads.get(&rocky_core::physical_edges::fold_identifier(read)) {
+        match schema.read_target(read) {
             Some(ReadTarget::Model(model)) => self
                 .models
                 .get_key_value(model.as_str())
@@ -564,7 +617,7 @@ impl SemanticGraph {
                 .any(|target| matches!(target, ReadTarget::Model(m) if m == model)))
             || schema.possible_reads.contains(model)
             || (schema.lineage_is_incomplete()
-                && !reads.contains_key(&rocky_core::physical_edges::fold_identifier(model)))
+                && !reads.contains_key(&read_key(model, schema.exact_names)))
     }
 
     /// The upstream models of `reader` whose output it may read
@@ -619,11 +672,7 @@ impl SemanticGraph {
     /// Whether `read` is `reader`'s own name and the table `reader` writes.
     fn reads_own_table(&self, reader: &str, read: &str) -> bool {
         read == reader
-            && self
-                .models
-                .get(reader)
-                .and_then(|s| s.reads.as_ref())
-                .and_then(|r| r.get(&rocky_core::physical_edges::fold_identifier(read)))
+            && self.models.get(reader).and_then(|s| s.read_target(read))
                 == Some(&ReadTarget::OwnTable)
     }
 
@@ -796,7 +845,8 @@ fn star_columns<'a>(
     outer: &lineage::StarModifiers,
     source_names: &[&str],
     positions_known: bool,
-) -> Vec<(&'a str, Option<&'a str>, StarColumn)> {
+    duckdb: bool,
+) -> Vec<(Cow<'a, str>, Option<&'a str>, StarColumn)> {
     let inner = table_ref.star_modifiers.for_relation(source_names);
     let list = &table_ref.derived_column_list;
     if list.is_empty() {
@@ -805,15 +855,22 @@ fn star_columns<'a>(
             .for_relation(source_names);
         let placed = !table_ref.derived_list_unplaced;
         return names
-            .map(|name| (name, placed.then_some(name), through.column(name)))
+            .map(|name| {
+                (
+                    Cow::Borrowed(name),
+                    placed.then_some(name),
+                    through.column(name),
+                )
+            })
             .collect();
     }
     let kept = names.filter(|name| inner.column(name) != StarColumn::Excluded);
     let positions_known = positions_known && !table_ref.derived_list_unplaced;
-    through_column_list(kept, list, positions_known)
+    let through = through_column_list(kept, list, positions_known);
+    relation_column_names(through, duckdb && positions_known)
         .into_iter()
         .map(|(name, source)| {
-            let effect = match outer.column(name) {
+            let effect = match outer.column(&name) {
                 StarColumn::Kept
                     if source.is_some_and(|s| inner.column(s) == StarColumn::Replaced) =>
                 {
@@ -824,6 +881,42 @@ fn star_columns<'a>(
             (name, source, effect)
         })
         .collect()
+}
+
+/// The names a star sees for one relation's `(output name, source column)`
+/// pairs. With `duckdb` set, a later column of a repeated name is renamed as
+/// DuckDB renames it, so `EXCLUDE (n)` removes the first `n` only (#3246).
+/// No rule is known for another warehouse, and no position is known where
+/// the caller leaves `duckdb` unset, so the names stay.
+fn relation_column_names<'a>(
+    columns: Vec<(&'a str, Option<&'a str>)>,
+    duckdb: bool,
+) -> Vec<(Cow<'a, str>, Option<&'a str>)> {
+    let mut taken = DuckDbNames::default();
+    columns
+        .into_iter()
+        .map(|(name, source)| {
+            let name = if duckdb {
+                Cow::Owned(taken.claim(name))
+            } else {
+                Cow::Borrowed(name)
+            };
+            (name, source)
+        })
+        .collect()
+}
+
+/// Whether a star removes or recomputes a name its relation has more than
+/// once. Which of those columns it acts on is then unknown. Names that
+/// [`relation_column_names`] renamed never repeat.
+fn changes_repeated_name<'a>(
+    columns: impl IntoIterator<Item = (&'a str, StarColumn)>,
+    names: ColumnNames,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    columns
+        .into_iter()
+        .any(|(name, effect)| !seen.insert(names.key(name)) && effect != StarColumn::Kept)
 }
 
 /// The columns a star returns over a table read with a column list on its
@@ -971,7 +1064,7 @@ pub fn build_semantic_graph(
         .collect();
 
     // Every model a bare read could bind to (#1354), for `reads` (#2674).
-    let bare_reads = crate::resolve::BareReadIndex::new(&project.models);
+    let bare_reads = crate::resolve::BareReadIndex::new(&project.models, &project.target_dialects);
     let model_names: std::collections::HashSet<&str> = project
         .models
         .iter()
@@ -1063,6 +1156,7 @@ pub fn build_semantic_graph(
             .get(model_name.as_str())
             .copied()
             .unwrap_or_default();
+        let exact_names = project.target_dialects.matches_names_exactly(model_name);
         let mut reads: HashMap<String, ReadTarget> = HashMap::new();
         let mut possible_reads: HashSet<String> = HashSet::new();
         // The reads that may be a `WITH` name or a table (#2696).
@@ -1122,6 +1216,25 @@ pub fn build_semantic_graph(
                         .or_default()
                         .insert(m.clone());
                 }
+                // Exact binding leaves `Orders` unbound beside an upstream
+                // `orders`. The column checks look a relation up ignoring
+                // case, so the reader is not judged against that upstream.
+                if default_schema.is_some()
+                    && exact_names
+                    && matches!(binding, crate::resolve::BareBinding::External)
+                {
+                    let folded = fold_identifier(name);
+                    for upstream in reader_upstream.iter().filter(|up| {
+                        model_by_name
+                            .get(up.as_str())
+                            .is_some_and(|m| fold_identifier(&m.config.target.table) == folded)
+                    }) {
+                        missed
+                            .entry(model_name.clone())
+                            .or_default()
+                            .insert(upstream.clone());
+                    }
+                }
                 let target = match binding {
                     crate::resolve::BareBinding::Model(m)
                         if reader_upstream.contains(&m) && !reads_source_instead(&m, name) =>
@@ -1133,10 +1246,7 @@ pub fn build_semantic_graph(
                     // the one bare names are read from does not read its
                     // own table when a source table of that name is known.
                     crate::resolve::BareBinding::External
-                        if rocky_core::physical_edges::fold_identifier(name)
-                            == rocky_core::physical_edges::fold_identifier(
-                                &model.config.target.table,
-                            )
+                        if same_identifier(name, &model.config.target.table, exact_names)
                             && !matches!(
                                 model.config.strategy,
                                 rocky_core::models::StrategyConfig::Ephemeral
@@ -1149,10 +1259,9 @@ pub fn build_semantic_graph(
                     | crate::resolve::BareBinding::External
                     | crate::resolve::BareBinding::Ambiguous(_) => ReadTarget::Table,
                 };
-                (rocky_core::physical_edges::fold_identifier(name), target)
+                (read_key(name, exact_names), target)
             });
-        // Two spellings of one name fold to one key, and they reach one
-        // table. `bind` matches an ephemeral model's name exactly, so a
+        // Two spellings with one key reach one table. `bind` matches an ephemeral model's name exactly, so a
         // binding to a model wins over a spelling that missed it, one that
         // reads as the model's own table included.
         for (key, target) in bound {
@@ -1186,15 +1295,18 @@ pub fn build_semantic_graph(
             .chain(lineage_result.nested_sources.iter())
             .filter(|name| name.contains('.'));
         for name in qualified {
-            if let Some(m) =
-                crate::typecheck::qualified_upstream_model(name, reader_upstream, &model_by_name)
-            {
+            if let Some(m) = crate::typecheck::qualified_upstream_model(
+                name,
+                reader_upstream,
+                &model_by_name,
+                exact_names,
+            ) {
                 reached
                     .entry(model_name.clone())
                     .or_default()
                     .insert(m.to_string());
                 reads
-                    .entry(rocky_core::physical_edges::fold_identifier(name))
+                    .entry(read_key(name, exact_names))
                     .or_insert_with(|| ReadTarget::Model(m.to_string()));
             } else {
                 possible_reads.extend(
@@ -1206,6 +1318,7 @@ pub fn build_semantic_graph(
                                     name,
                                     std::slice::from_ref(up),
                                     &model_by_name,
+                                    exact_names,
                                 )
                                 .is_some_and(|found| found == m.config.name)
                             })
@@ -1222,7 +1335,7 @@ pub fn build_semantic_graph(
             .filter(|t| t.binding != lineage::TableBinding::Physical)
         {
             reads
-                .entry(rocky_core::physical_edges::fold_identifier(&cte.name))
+                .entry(read_key(&cte.name, exact_names))
                 .or_insert(ReadTarget::Local);
         }
         // Whether this model's read of `name`, a model's name, binds to another
@@ -1232,14 +1345,13 @@ pub fn build_semantic_graph(
         let star_reads_other_model = |name: &str| {
             model_names.contains(name)
                 && matches!(
-                    reads.get(&rocky_core::physical_edges::fold_identifier(name)),
+                    reads.get(&read_key(name, exact_names)),
                     Some(ReadTarget::Model(m)) if m != name
                 )
         };
         // Whether this model's star over `name` reads the model of that name.
         let star_reads_model = |name: &str| {
-            reads.get(&rocky_core::physical_edges::fold_identifier(name))
-                == Some(&ReadTarget::Model(name.to_string()))
+            reads.get(&read_key(name, exact_names)) == Some(&ReadTarget::Model(name.to_string()))
         };
 
         // The model whose columns a star over `name` takes: the model of that
@@ -1257,7 +1369,7 @@ pub fn build_semantic_graph(
                 return spelled(name).then(|| name.to_string());
             }
             let default = default_schema.as_ref()?;
-            match reads.get(&fold_identifier(name))? {
+            match reads.get(&read_key(name, exact_names))? {
                 ReadTarget::Model(m)
                     if default.writers.contains(m) && models.contains_key(m) && spelled(m) =>
                 {
@@ -1276,7 +1388,7 @@ pub fn build_semantic_graph(
             }
             source_schemas.get(name).or_else(|| {
                 let [qualified, bare] = default_schema.as_ref()?.cache_keys(name)?;
-                let key = fold_identifier(name);
+                let key = read_key(name, exact_names);
                 if !matches!(
                     reads.get(&key),
                     Some(ReadTarget::Table | ReadTarget::OwnTable)
@@ -1309,8 +1421,7 @@ pub fn build_semantic_graph(
                     && (matches!(
                         m.config.strategy,
                         rocky_core::models::StrategyConfig::Ephemeral
-                    ) || rocky_core::physical_edges::fold_identifier(&m.config.target.table)
-                        == rocky_core::physical_edges::fold_identifier(table))
+                    ) || same_identifier(&m.config.target.table, table, exact_names))
             })
         };
 
@@ -1356,6 +1467,12 @@ pub fn build_semantic_graph(
         // dominated star-expanded models.
         let mut output_columns: Vec<ColumnDef> = Vec::new();
         let mut output_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Quoting of the names the projection spells out; the star pass below
+        // adds what it takes from upstream models.
+        let mut name_quoting = crate::duplicate_output::written_quoting(
+            &model.sql,
+            project.target_dialects.parse_dialect(model_name),
+        );
 
         for col_lineage in &lineage_result.columns {
             // An output built from several columns has one lineage entry per
@@ -1416,15 +1533,40 @@ pub fn build_semantic_graph(
                 &model.sql,
                 project.target_dialects.parse_dialect(model_name),
             );
-        // Output names so far, lower-cased, to spot a name the star repeats.
+        let column_names =
+            ColumnNames::of(project.target_dialects.parse_dialect(model_name).with_names);
+        let duckdb = every_target_is_duckdb(project.target_dialects.for_model(model_name));
+        // Output names so far, as compared, to spot a name the star repeats.
         let mut star_names: std::collections::HashSet<String> = if star_complete {
-            output_names.iter().map(|n| n.to_lowercase()).collect()
+            output_names.iter().map(|n| column_names.key(n)).collect()
         } else {
             std::collections::HashSet::new()
         };
         // If SELECT *, expand upstream model columns into output
         if lineage_result.has_star && !top.unmodelled {
-            for table_ref in &lineage_result.source_tables {
+            // A qualified star, or a bare one over a `SEMI` or `ANTI` join,
+            // does not return every relation in `FROM` (#3286). Only DuckDB
+            // and Databricks drop the filtering side: ClickHouse returns it,
+            // and elsewhere `i semi JOIN j` gives `i` an alias.
+            let skipped = lineage::relations_no_star_returns(
+                &model.sql,
+                project.target_dialects.parse_dialect(model_name),
+                &lineage_result.source_tables,
+                matches!(
+                    project.target_dialects.for_model(model_name),
+                    OperandTarget::Targets { dialects, unruled }
+                        if !dialects.is_empty()
+                            && unruled.is_empty()
+                            && dialects.iter().all(|d| matches!(
+                                d,
+                                OperandDialect::DuckDb | OperandDialect::Databricks
+                            ))
+                ),
+            );
+            for (index, table_ref) in lineage_result.source_tables.iter().enumerate() {
+                if skipped.contains(&index) {
+                    continue;
+                }
                 // The modifiers for the sources a derived table or `WITH`
                 // body passes through its own star: the outer star's over
                 // the inner one's.
@@ -1513,19 +1655,25 @@ pub fn build_semantic_graph(
                         let positions_known = positions_known(inner_name);
                         star_unresolved |=
                             !table_ref.derived_column_list.is_empty() && !positions_known;
-                        for (name, source, effect) in star_columns(
+                        let columns = star_columns(
                             inner_columns.into_iter(),
                             table_ref,
                             &rel,
                             &inner_names,
                             positions_known,
-                        ) {
+                            duckdb,
+                        );
+                        star_unresolved |= changes_repeated_name(
+                            columns.iter().map(|(n, _, e)| (n.as_ref(), *e)),
+                            column_names,
+                        );
+                        for (name, source, effect) in columns {
                             if effect == StarColumn::Excluded {
                                 continue;
                             }
                             star_unresolved |= source.is_none();
                             if output_names.insert(name.to_string()) {
-                                let col_arc: Arc<str> = Arc::from(name);
+                                let col_arc: Arc<str> = Arc::from(name.as_ref());
                                 output_columns.push(ColumnDef {
                                     name: name.to_string(),
                                 });
@@ -1602,8 +1750,7 @@ pub fn build_semantic_graph(
                         matches!(
                             m.config.strategy,
                             rocky_core::models::StrategyConfig::Ephemeral
-                        ) || rocky_core::physical_edges::fold_identifier(&m.config.target.table)
-                            == rocky_core::physical_edges::fold_identifier(table_name)
+                        ) || same_identifier(&m.config.target.table, table_name, exact_names)
                     });
                     if !upstream_schema.schema_is_complete()
                         || is_snapshot
@@ -1619,21 +1766,36 @@ pub fn build_semantic_graph(
                         star_unresolved |= !positions_known;
                     }
                     let names = upstream_schema.columns.iter().map(|c| c.name.as_str());
-                    for (name, source) in
-                        through_column_list(names, &table_ref.column_list, positions_known)
-                    {
-                        let effect = rel.column(name);
+                    let columns = relation_column_names(
+                        through_column_list(names, &table_ref.column_list, positions_known),
+                        duckdb && positions_known && !table_ref.column_list.is_empty(),
+                    );
+                    star_unresolved |= changes_repeated_name(
+                        columns.iter().map(|(n, _)| (n.as_ref(), rel.column(n))),
+                        column_names,
+                    );
+                    for (name, source) in columns {
+                        let effect = rel.column(&name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
                         star_unresolved |= source.is_none();
-                        if star_complete && !star_names.insert(name.to_lowercase()) {
+                        if star_complete && !star_names.insert(column_names.key(&name)) {
                             // Two outputs share a name: the warehouse keeps
                             // both, and may rename one (`id_1`).
                             star_complete = false;
                         }
                         if output_names.insert(name.to_string()) {
-                            let col_arc: Arc<str> = Arc::from(name);
+                            // A column list or a `REPLACE` changes what is
+                            // written, so only a plain pass-through keeps it.
+                            if table_ref.column_list.is_empty()
+                                && effect != StarColumn::Replaced
+                                && let Some(quoted) =
+                                    upstream_schema.name_quoting.get(name.as_ref())
+                            {
+                                name_quoting.insert(name.to_string(), *quoted);
+                            }
+                            let col_arc: Arc<str> = Arc::from(name.as_ref());
                             output_columns.push(ColumnDef {
                                 name: name.to_string(),
                             });
@@ -1656,36 +1818,22 @@ pub fn build_semantic_graph(
                             });
                         }
                     }
-                } else if let Some(derived_cols) = &table_ref.derived_columns {
+                } else if table_ref.derived_columns.is_some()
+                    || !table_ref.derived_sources.is_empty()
+                {
                     star_complete = false;
-                    // Derived table (subquery in FROM): expand to the inner
-                    // query's statically-resolved output columns. These carry
-                    // no cross-model edge (the subquery isn't a named model or
-                    // source), so their types stay Unknown — that's enough for
-                    // the column to exist in the output schema (e.g. the E020
-                    // time_column check) without weakening any type-shape check.
-                    star_unresolved = true;
-                    for col_name in derived_cols {
-                        if rel.column(col_name) == StarColumn::Excluded {
-                            continue;
-                        }
-                        if output_names.insert(col_name.clone()) {
-                            output_columns.push(ColumnDef {
-                                name: col_name.clone(),
-                            });
-                        }
-                    }
-                } else if !table_ref.derived_sources.is_empty() {
-                    star_complete = false;
-                    // Derived table whose inner projection is itself an
-                    // unresolved `SELECT *` (e.g. the importer's microbatch
-                    // wrapper `SELECT * FROM (SELECT * FROM up) AS x`). The
-                    // inner star can't be enumerated at the SQL layer, but the
-                    // model/source graph here can: resolve each inner source
-                    // transitively so the outer star isn't an empty schema.
-                    // Columns carry no cross-model edge (their types stay
-                    // Unknown), which is enough for presence checks like E020
-                    // without weakening any type-shape diagnostic.
+                    // Derived table (subquery in FROM). Its columns are the
+                    // inner query's statically-resolved output columns, and,
+                    // for an inner `SELECT *` over tables (e.g. the importer's
+                    // microbatch wrapper `SELECT * FROM (SELECT * FROM up) AS
+                    // x`), the columns of each table the model/source graph
+                    // knows. Both can be present: `SELECT *, 1 AS b FROM up`,
+                    // or a `WITH` name joined to a table (#3208).
+                    // None carries a cross-model edge (the subquery isn't a
+                    // named model or source), so their types stay Unknown.
+                    // That is enough for presence checks like E020 without
+                    // weakening any type-shape diagnostic. The list may be
+                    // only a part of the output, so it is never complete.
                     star_unresolved = true;
                     for inner_name in &table_ref.derived_sources {
                         if through.unmodelled {
@@ -1711,6 +1859,7 @@ pub fn build_semantic_graph(
                             &rel,
                             &source_names(inner_name),
                             positions_known(inner_name),
+                            duckdb,
                         ) {
                             if effect != StarColumn::Excluded
                                 && output_names.insert(name.to_string())
@@ -1721,20 +1870,38 @@ pub fn build_semantic_graph(
                             }
                         }
                     }
+                    for col_name in table_ref.derived_columns.iter().flatten() {
+                        if rel.column(col_name) == StarColumn::Excluded {
+                            continue;
+                        }
+                        if output_names.insert(col_name.clone()) {
+                            output_columns.push(ColumnDef {
+                                name: col_name.clone(),
+                            });
+                        }
+                    }
                 } else if let Some(source_cols) = star_source(table_name) {
                     // A source schema lists what Rocky was told, which may be
                     // fewer columns than the table has.
                     star_complete = false;
                     // External source with known schema
                     let names = source_cols.iter().map(|c| c.name.as_str());
-                    for (name, source) in through_column_list(names, &table_ref.column_list, true) {
-                        let effect = rel.column(name);
+                    let columns = relation_column_names(
+                        through_column_list(names, &table_ref.column_list, true),
+                        duckdb && !table_ref.column_list.is_empty(),
+                    );
+                    star_unresolved |= changes_repeated_name(
+                        columns.iter().map(|(n, _)| (n.as_ref(), rel.column(n))),
+                        column_names,
+                    );
+                    for (name, source) in columns {
+                        let effect = rel.column(&name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
                         star_unresolved |= source.is_none();
                         if output_names.insert(name.to_string()) {
-                            let col_arc: Arc<str> = Arc::from(name);
+                            let col_arc: Arc<str> = Arc::from(name.as_ref());
                             output_columns.push(ColumnDef {
                                 name: name.to_string(),
                             });
@@ -1788,17 +1955,19 @@ pub fn build_semantic_graph(
                     for spec in specs {
                         let repeats = output_columns
                             .iter()
-                            .any(|c| c.name.eq_ignore_ascii_case(&spec.name));
+                            .any(|c| column_names.same(&c.name, &spec.name));
                         if repeats {
                             surrogate_key_repeats.extend(
                                 output_columns[..selected]
                                     .iter()
-                                    .filter(|c| c.name.eq_ignore_ascii_case(&spec.name))
+                                    .filter(|c| column_names.same(&c.name, &spec.name))
                                     .map(|c| c.name.clone()),
                             );
                             unresolved_projections += 1;
                         } else {
                             output_names.insert(spec.name.clone());
+                            // The run writes the key name unquoted.
+                            name_quoting.insert(spec.name.clone(), false);
                             output_columns.push(ColumnDef { name: spec.name });
                         }
                     }
@@ -1824,6 +1993,8 @@ pub fn build_semantic_graph(
                 star_columns_complete: star_complete && !star_unresolved,
                 lineage_gaps,
                 surrogate_key_repeats,
+                exact_names,
+                name_quoting,
                 upstream: upstream_map
                     .get(model_name.as_str())
                     .map(|deps| deps.iter().map(std::string::ToString::to_string).collect())
@@ -2100,6 +2271,111 @@ mod tests {
         let project = Project::from_models(models).unwrap();
         let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
         graph.models.get(name).expect("model present").clone()
+    }
+
+    /// A star in a model's own `SELECT` lists the columns it returns, not
+    /// those of every relation in `FROM` (#3286).
+    #[test]
+    fn a_qualified_star_takes_only_its_relation() {
+        use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+        let targets = |dialects: &[OperandDialect], unruled: &[&str]| OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: unruled.iter().map(ToString::to_string).collect(),
+        };
+        let duckdb = targets(&[OperandDialect::DuckDb], &[]);
+        let clickhouse = targets(&[], &["clickhouse"]);
+        let listed = |sql: &str, target: &OperandTarget| {
+            let models = vec![
+                make_model("i", "SELECT 1 AS a"),
+                make_model("j", "SELECT 2 AS b"),
+                make_model("k", "SELECT 3 AS c"),
+                make_model("m", sql),
+            ];
+            let mut project = Project::from_models(models).unwrap();
+            project.target_dialects = TargetDialects::uniform(target.clone());
+            let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+            let columns: Vec<String> = graph.models["m"]
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            let mut sources: Vec<String> = graph
+                .edges
+                .iter()
+                .filter(|e| &*e.target.model == "m")
+                .map(|e| format!("{}.{}", e.source.model, e.source.column))
+                .collect();
+            sources.sort();
+            (columns, sources)
+        };
+        let want = |columns: &[&str], sources: &[&str]| {
+            let own = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+            (own(columns), own(sources))
+        };
+        let only_i = want(&["a"], &["i.a"]);
+        let only_j = want(&["b"], &["j.b"]);
+        let both = want(&["a", "b"], &["i.a", "j.b"]);
+        let i_and_k = want(&["a", "c"], &["i.a", "k.c"]);
+        for (sql, expected) in [
+            ("SELECT i.* FROM i JOIN j ON true", &only_i),
+            ("SELECT x.* FROM i AS x JOIN j ON true", &only_i),
+            ("SELECT j.* FROM i JOIN j ON true", &only_j),
+            ("SELECT i.*, j.* FROM i JOIN j ON true", &both),
+            ("SELECT *, i.* FROM i JOIN j ON true", &both),
+            ("SELECT * FROM i JOIN j ON true", &both),
+            ("SELECT * FROM i SEMI JOIN j ON true", &only_i),
+            ("SELECT * FROM i LEFT ANTI JOIN j ON true", &only_i),
+            (
+                "SELECT * FROM i SEMI JOIN j ON true JOIN k ON true",
+                &i_and_k,
+            ),
+            (
+                "SELECT * FROM i JOIN k ON true ANTI JOIN j ON true",
+                &i_and_k,
+            ),
+            // The side a `RIGHT SEMI` join keeps is not worked out.
+            ("SELECT * FROM i RIGHT SEMI JOIN j ON true", &both),
+        ] {
+            assert_eq!(&listed(sql, &duckdb), expected, "{sql}");
+        }
+        // A column the query names by itself stays. The graph lists named
+        // columns before star columns.
+        assert_eq!(
+            listed("SELECT i.*, j.b FROM i JOIN j ON true", &duckdb).0,
+            ["b", "a"]
+        );
+        // Not certain: an unnamed item, or a qualifier that is no relation.
+        for sql in [
+            "SELECT i.*, (j.b) FROM i JOIN j ON true",
+            "SELECT s.* FROM i JOIN j ON true",
+        ] {
+            assert!(listed(sql, &duckdb).0.contains(&"b".to_string()), "{sql}");
+        }
+        // A warehouse without the join, ClickHouse, a model that also runs on
+        // one of them, and an unknown warehouse keep both sides.
+        let semi = "SELECT * FROM i LEFT SEMI JOIN j ON true";
+        assert_eq!(
+            listed(semi, &targets(&[OperandDialect::Databricks], &[])),
+            only_i
+        );
+        for target in [
+            targets(&[OperandDialect::Postgres], &[]),
+            targets(&[OperandDialect::Snowflake], &[]),
+            targets(&[OperandDialect::DuckDb, OperandDialect::Postgres], &[]),
+            targets(&[OperandDialect::DuckDb], &["clickhouse"]),
+            clickhouse.clone(),
+            OperandTarget::default(),
+        ] {
+            assert_eq!(listed(semi, &target), both, "{target:?}");
+        }
+        // PostgreSQL reads `semi` as an alias of `i`.
+        assert_eq!(
+            listed(
+                "SELECT * FROM i semi JOIN j ON true",
+                &targets(&[OperandDialect::Postgres], &[])
+            ),
+            both
+        );
     }
 
     /// `up` with its SQL and sidecar written to `dir`, so the builder reads

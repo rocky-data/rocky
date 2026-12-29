@@ -120,21 +120,24 @@ pub fn build_graph(
     models_dir: &Path,
     project_root: Option<&Path>,
 ) -> SelectorGraph {
-    let model_names: BTreeSet<String> = project
-        .models
-        .iter()
-        .map(|m| m.config.name.to_ascii_lowercase())
-        .collect();
-    let model_targets: BTreeSet<String> = project
+    // The names a read of a model can have, as configured. A reader whose
+    // warehouse matches names by exact spelling is compared with these; any
+    // other reader with the lower-cased set (#3230).
+    let spelled_models: BTreeSet<String> = project
         .models
         .iter()
         .flat_map(|m| {
             let t = &m.config.target;
             [
-                format!("{}.{}", t.schema, t.table).to_ascii_lowercase(),
-                format!("{}.{}.{}", t.catalog, t.schema, t.table).to_ascii_lowercase(),
+                m.config.name.clone(),
+                format!("{}.{}", t.schema, t.table),
+                format!("{}.{}.{}", t.catalog, t.schema, t.table),
             ]
         })
+        .collect();
+    let folded_models: BTreeSet<String> = spelled_models
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
         .collect();
     let models_root_name = models_dir.file_name().map(PathBuf::from);
 
@@ -157,13 +160,25 @@ pub fn build_graph(
         let raw = to_slash(&model.file_path);
         paths.push(raw.trim_start_matches("./").to_string());
 
-        let mut sources: Vec<String> = rocky_sql::lineage::referenced_tables_with(
+        let exact = project
+            .target_dialects
+            .matches_names_exactly(&model.config.name);
+        let mut sources: Vec<String> = rocky_sql::lineage::table_reads_spelled(
             &model.sql,
             project.target_dialects.parse_dialect(&model.config.name),
         )
+        .map(|reads| reads.tables)
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| !model_names.contains(t) && !model_targets.contains(t))
+        .filter(|t| {
+            if exact {
+                !spelled_models.contains(t)
+            } else {
+                !folded_models.contains(&t.to_lowercase())
+            }
+        })
+        // A `source:` selector ignores case.
+        .map(|t| t.to_lowercase())
         .collect();
         sources.extend(model.config.sources.iter().map(|s| {
             [s.catalog.as_str(), s.schema.as_str(), s.table.as_str()]
@@ -652,6 +667,50 @@ fn load_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3230: on ClickHouse `s.Orders` beside a model that writes `s.orders`
+    /// is a source table, so `source:` finds its reader.
+    #[test]
+    fn a_read_in_another_case_is_a_source_on_clickhouse() {
+        use rocky_compiler::operand_check::OperandTarget;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            ("orders", "SELECT 1 AS id"),
+            ("reader", "SELECT id FROM s.Orders"),
+            ("spelled", "SELECT id FROM s.orders"),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\n\
+                     table = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let clickhouse = TargetDialects::uniform(OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        });
+        for (dialects, want) in [
+            (clickhouse, vec!["reader"]),
+            (TargetDialects::default(), vec![]),
+        ] {
+            let project = load_project(
+                dir.path(),
+                None,
+                &rocky_core::run_vars::RunVars::default(),
+                UnparseableModels::Refuse,
+                &dialects,
+            )
+            .unwrap();
+            let graph = build_graph(&project, dir.path(), None);
+            let selector = selector::parse(&["source:s.orders".to_string()]).unwrap();
+            let found = selector.resolve(&graph, None).unwrap().selected;
+            assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), want);
+        }
+    }
 
     /// Two models; `m` reads `base` and carries `@var(k, 2)` (#2315).
     fn write_var_project(dir: &Path) {

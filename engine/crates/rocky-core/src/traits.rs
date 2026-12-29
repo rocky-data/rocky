@@ -471,6 +471,13 @@ pub trait WarehouseAdapter: Send + Sync {
         false
     }
 
+    /// Whether a failed query proves that a column it names does not exist.
+    /// Every other failure (a timeout, a lock, a syntax or permission error)
+    /// must return false: it says nothing about the column.
+    fn is_missing_column_error(&self, _error: &AdapterError) -> bool {
+        false
+    }
+
     /// Does the warehouse treat a QUOTED identifier's case as part of object
     /// identity, as observed right now?
     ///
@@ -1639,6 +1646,26 @@ pub trait SqlDialect: Send + Sync {
         update_cols: &ColumnSelection,
     ) -> AdapterResult<String>;
 
+    /// The spelling to give [`SqlDialect::merge_into`] for a column that the
+    /// existing target stores in another case than `merge_into` would reach.
+    ///
+    /// `stored` is the target's column names as the warehouse reports them.
+    /// `None` keeps `name` as it is; a dialect that overrides this then writes
+    /// it in lower case. The returned string, the stored name in double quotes,
+    /// is only meaningful to this dialect's `merge_into`. Two names can reach
+    /// one column, so the caller checks for that. Default `None`: the warehouse
+    /// matches the column names of a MERGE without regard to case, or the
+    /// dialect writes them as given.
+    fn stored_column_spelling(&self, _name: &str, _stored: &[&str]) -> Option<String> {
+        None
+    }
+
+    /// Whether [`SqlDialect::stored_column_spelling`] can return a name, so the
+    /// runner describes the target before it renders a MERGE.
+    fn needs_stored_column_spelling(&self) -> bool {
+        false
+    }
+
     /// SELECT clause with optional metadata columns appended.
     /// Returns the SELECT portion only (no FROM/WHERE).
     fn select_clause(
@@ -1873,7 +1900,11 @@ pub trait SqlDialect: Send + Sync {
         partition_cols: &[std::sync::Arc<str>],
         source_sql: &str,
     ) -> String {
-        let cols = partition_cols.join(", ");
+        let cols = partition_cols
+            .iter()
+            .map(|c| self.bare_column_identifier(c))
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
             "DELETE FROM {target} WHERE ({cols}) IN (\
              SELECT DISTINCT {cols} FROM ({source_sql}) AS _rocky_incoming\
@@ -1885,7 +1916,8 @@ pub trait SqlDialect: Send + Sync {
     /// an append that names its columns, for an incremental model whose
     /// output column order differs from the target's.
     ///
-    /// `columns` are validated identifiers, or metadata columns rendered by
+    /// `columns` arrive already rendered: quoted with
+    /// [`Self::bare_column_identifier`], or metadata columns rendered by
     /// [`Self::metadata_column_ref`]. SQL Server overrides to lift the
     /// model's CTEs out of the derived table.
     fn insert_into_columns(&self, target: &str, columns: &[String], select_sql: &str) -> String {
@@ -1895,15 +1927,27 @@ pub trait SqlDialect: Send + Sync {
         )
     }
 
-    /// How a replication metadata column is referenced, spelled exactly as
-    /// [`Self::select_clause`] names its alias. A replication INSERT that
+    /// A column name exactly as a catalog or a result set reported it, ready
+    /// for a statement that must reach (or create) that very column:
+    /// `ADD COLUMN`, and the column list of a named INSERT. `name` is a
+    /// validated identifier.
+    ///
+    /// Default: [`Self::bare_column_identifier`], which keeps a name on a
+    /// warehouse that matches columns without regard to case. PostgreSQL and
+    /// Redshift override: they fold a bare name to lower case, so they quote
+    /// it as written (#3276).
+    fn stored_column_identifier(&self, name: &str) -> String {
+        self.bare_column_identifier(name)
+    }
+
+    /// How a metadata column is named: [`Self::select_clause`] writes this as
+    /// its alias, and a reference spells it the same way. A replication INSERT that
     /// names its columns (#2468) must reach the column the copy created.
     ///
-    /// Default: the bare name. Snowflake overrides: it quotes the alias, so
-    /// the column keeps its lower case and a bare reference would fold to
-    /// upper case and miss it.
+    /// Default: [`Self::bare_column_identifier`]. Snowflake overrides: it
+    /// keeps the alias as written, so the column stays lower case.
     fn metadata_column_ref(&self, name: &str) -> String {
-        name.to_string()
+        self.bare_column_identifier(name)
     }
 
     /// `ALTER TABLE … ADD COLUMN <column> <type>` for schema drift and an
@@ -1913,6 +1957,7 @@ pub trait SqlDialect: Send + Sync {
     /// spells it `ALTER TABLE t ADD <column> <type>` and refuses the
     /// `COLUMN` keyword. Callers validate `column` and `data_type` first.
     fn add_column_sql(&self, table_ref: &str, column: &str, data_type: &str) -> String {
+        let column = self.bare_column_identifier(column);
         format!("ALTER TABLE {table_ref} ADD COLUMN {column} {data_type}")
     }
 
@@ -1925,7 +1970,7 @@ pub trait SqlDialect: Send + Sync {
     /// ClickHouse overrides: its `max` over no rows returns the type's
     /// default (`1970-01-01 00:00:00` for a `DateTime`), not NULL.
     fn max_aggregate(&self, column: &str) -> String {
-        format!("MAX({column})")
+        format!("MAX({})", self.bare_column_identifier(column))
     }
 
     /// `expr` minus `amount` `unit`s, where `unit` is a singular upper-case
@@ -2168,6 +2213,26 @@ pub trait SqlDialect: Send + Sync {
         format!("\"{name}\"")
     }
 
+    /// The quoted form [`SqlDialect::merge_into`] writes for a configured
+    /// column name. `name` is a validated plain identifier.
+    ///
+    /// The default is [`SqlDialect::quote_identifier`], which keeps the name
+    /// as written. A dialect that folds bare names, and whose MERGE quotes the
+    /// folded form, overrides this.
+    fn merge_column_identifier(&self, name: &str) -> String {
+        self.quote_identifier(name)
+    }
+
+    /// A quoted form of `name` that resolves as the bare name would, so a
+    /// reserved word (`order`) stays usable. `name` is a validated plain
+    /// identifier.
+    ///
+    /// Snowflake overrides this: it folds a bare name to upper case, though
+    /// its MERGE quotes the name as written.
+    fn bare_column_identifier(&self, name: &str) -> String {
+        self.merge_column_identifier(name)
+    }
+
     /// Whether this warehouse's `clone_table_for_branch` writes to
     /// `{source.catalog}.{branch_schema}.{table}`.
     ///
@@ -2187,9 +2252,9 @@ pub trait SqlDialect: Send + Sync {
     /// BigQuery spell it `* EXCEPT (a, b)`. Trino has neither, so the default
     /// is `None`, and a caller that needs one refuses instead of guessing.
     ///
-    /// The names are emitted as given, without quotes. Callers pass validated
-    /// identifiers that they also created without quotes, so both references
-    /// fold the same way. Snowflake, for example, upper-cases both.
+    /// The names are emitted as given. Callers pass them as
+    /// [`SqlDialect::bare_column_identifier`] renders them, which resolves as
+    /// the bare name would.
     ///
     /// Quarantine `split` mode uses it to keep its label columns out of the
     /// valid table (#1937).
@@ -2304,6 +2369,7 @@ pub trait SqlDialect: Send + Sync {
     ) -> AdapterResult<String> {
         rocky_sql::validation::validate_identifier(column).map_err(AdapterError::new)?;
         crate::sql_gen::validate_sql_type(new_type).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(column);
         Ok(format!(
             "ALTER TABLE {table_ref} ALTER COLUMN {column} TYPE {new_type}"
         ))

@@ -583,7 +583,7 @@ rocky lint --output json            # Machine-readable findings
 | Argument or flag | Default | Description |
 |------------------|---------|-------------|
 | `[PATHS]...` | `models` | `.sql` files or directories. Directories are searched recursively. Hidden directories and `target` are skipped. |
-| `--fix` | off | Rewrite the findings marked "fixable" in the table below. Rocky does not write a file if the fix would make a readable file stop parsing. |
+| `--fix` | off | Rewrite the findings marked "fixable" in the table below. Rocky does not write a file if the fix would make a readable file stop parsing. It never rewrites `---toml` frontmatter, and it writes nothing if the frontmatter has no closing `---`. |
 
 ### Rules
 

@@ -23,7 +23,9 @@
 //! 2. A model reading a table with its own target's name reads itself or a
 //!    same-named table elsewhere: the read is external.
 //! 3. Otherwise the candidates are the other models whose target table is `x`
-//!    (compared folded, [`rocky_core::physical_edges::fold_identifier`]).
+//!    (compared folded, [`rocky_core::physical_edges::fold_identifier`];
+//!    by exact spelling when the reader runs on a warehouse that matches
+//!    names so, [`TargetDialects::matches_names_exactly`]).
 //!    - none: the read is external;
 //!    - one: the read binds to it;
 //!    - several: the read binds to the one that is also NAMED `x`, else to the
@@ -45,7 +47,7 @@ use crate::operand_check::TargetDialects;
 use std::collections::{HashMap, HashSet};
 
 use rocky_core::models::Model;
-use rocky_core::physical_edges::fold_identifier;
+use rocky_core::physical_edges::{fold_identifier, same_identifier};
 use rocky_ir::dag::DagNode;
 use rocky_sql::lineage;
 use thiserror::Error;
@@ -217,7 +219,7 @@ fn resolve_inner(
     dialects: &TargetDialects,
 ) -> (ResolveOutput, Vec<(String, String)>) {
     let model_names: HashSet<String> = models.iter().map(|m| m.config.name.clone()).collect();
-    let index = BareReadIndex::new(models);
+    let index = BareReadIndex::new(models, dialects);
     let mut per_model = Vec::with_capacity(models.len());
     let mut lineage_cache = HashMap::with_capacity(models.len());
     let mut diagnostics = Vec::new();
@@ -360,7 +362,7 @@ pub fn derived_model_edges(models: &[Model], dialects: &TargetDialects) -> Vec<(
         .filter(|m| seen_names.insert(m.config.name.clone()))
         .cloned()
         .collect();
-    let index = BareReadIndex::new(&unique);
+    let index = BareReadIndex::new(&unique, dialects);
     let mut per_model = Vec::with_capacity(unique.len());
     let mut auto: HashSet<(String, String)> = HashSet::new();
     for model in &unique {
@@ -410,16 +412,20 @@ pub struct BareReadIndex<'a> {
     by_table: HashMap<String, Vec<&'a Model>>,
     /// Models that write a table, by exact name. Used only to report `D012`.
     by_name: HashMap<&'a str, &'a Model>,
+    /// Which readers match names by exact spelling (#3230).
+    dialects: &'a TargetDialects,
 }
 
 impl<'a> BareReadIndex<'a> {
-    /// Index `models` (the whole project).
+    /// Index `models` (the whole project). `dialects` says which warehouse
+    /// each reader runs on, so how its spelling of a table name matches.
     #[must_use]
-    pub fn new(models: &'a [Model]) -> Self {
+    pub fn new(models: &'a [Model], dialects: &'a TargetDialects) -> Self {
         let mut index = BareReadIndex {
             ephemeral: HashSet::new(),
             by_table: HashMap::new(),
             by_name: HashMap::new(),
+            dialects,
         };
         for m in models {
             if matches!(
@@ -466,11 +472,12 @@ fn bind_bare_read(read: &str, reader: &Model, index: &BareReadIndex<'_>) -> Bare
         return BareBinding::Model(read.to_string());
     }
     let folded = fold_identifier(read);
+    let exact = index.dialects.matches_names_exactly(&reader.config.name);
     // A model reading a table with its OWN target's name reads itself (an
     // incremental self-read) or a same-named table in another schema the
     // search path decides. Neither is evidence for a sibling that happens to
     // write that name, so the read is external.
-    if fold_identifier(&reader.config.target.table) == folded {
+    if same_identifier(&reader.config.target.table, read, exact) {
         return BareBinding::External;
     }
     let candidates: Vec<&Model> = index
@@ -480,6 +487,7 @@ fn bind_bare_read(read: &str, reader: &Model, index: &BareReadIndex<'_>) -> Bare
             ms.iter()
                 .copied()
                 .filter(|m| m.config.name != reader.config.name)
+                .filter(|m| !exact || same_identifier(&m.config.target.table, read, true))
                 .collect()
         })
         .unwrap_or_default();
@@ -489,7 +497,7 @@ fn bind_bare_read(read: &str, reader: &Model, index: &BareReadIndex<'_>) -> Bare
         several => {
             let named: Vec<&&Model> = several
                 .iter()
-                .filter(|m| fold_identifier(&m.config.name) == folded)
+                .filter(|m| same_identifier(&m.config.name, read, exact))
                 .collect();
             if let [one] = named.as_slice() {
                 return BareBinding::Model(one.config.name.clone());
@@ -1638,5 +1646,77 @@ mod tests {
         let (dag_nodes, _lineage_cache, _diags) = resolve_dependencies(&models).unwrap();
         assert!(dag_nodes[0].depends_on.is_empty());
         rocky_ir::dag::topological_sort(&dag_nodes).expect("a self-read must not close a cycle");
+    }
+
+    fn clickhouse() -> TargetDialects {
+        TargetDialects::uniform(crate::operand_check::OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        })
+    }
+
+    fn edges(models: &[Model], dialects: &TargetDialects) -> Vec<(String, String)> {
+        derived_model_edges(models, dialects)
+    }
+
+    /// #3230: where names match by exact spelling, `Orders` and `orders` are
+    /// two tables, so a read binds only when spelled as the model's target.
+    #[test]
+    fn a_read_in_another_case_binds_no_model_where_names_match_exactly() {
+        let models = vec![
+            make_model_with_target("orders", "SELECT 1 AS id", "main", "orders"),
+            make_model("reader", "SELECT id FROM Orders"),
+        ];
+        assert!(edges(&models, &clickhouse()).is_empty());
+        assert_eq!(
+            edges(&models, &TargetDialects::default()),
+            [("reader".to_string(), "orders".to_string())]
+        );
+
+        let exact = vec![
+            make_model_with_target("orders", "SELECT 1 AS id", "main", "orders"),
+            make_model("reader", "SELECT id FROM orders"),
+        ];
+        assert_eq!(
+            edges(&exact, &clickhouse()),
+            [("reader".to_string(), "orders".to_string())]
+        );
+    }
+
+    /// #3230: two targets that differ by case are two candidates, and the
+    /// reader's own table is only the one spelled as it is.
+    #[test]
+    fn exact_names_pick_between_targets_that_differ_by_case() {
+        let models = vec![
+            make_model_with_target("lower", "SELECT 1 AS id", "a", "orders"),
+            make_model_with_target("upper", "SELECT 1 AS id", "b", "Orders"),
+            make_model("reader", "SELECT id FROM Orders"),
+        ];
+        assert_eq!(
+            edges(&models, &clickhouse()),
+            [("reader".to_string(), "upper".to_string())]
+        );
+
+        let own = vec![
+            make_model_with_target("source", "SELECT 1 AS id", "a", "Orders"),
+            make_model_with_target("reader", "SELECT id FROM Orders", "b", "orders"),
+        ];
+        assert_eq!(
+            edges(&own, &clickhouse()),
+            [("reader".to_string(), "source".to_string())]
+        );
+        assert!(edges(&own, &TargetDialects::default()).is_empty());
+    }
+
+    /// #3230: only a model that runs on ClickHouse alone matches exactly.
+    #[test]
+    fn a_model_that_also_runs_where_case_is_ignored_keeps_the_folded_match() {
+        let mixed = TargetDialects::uniform(crate::operand_check::OperandTarget::Targets {
+            dialects: vec![crate::operand_check::OperandDialect::DuckDb],
+            unruled: vec!["clickhouse".to_string()],
+        });
+        assert!(!mixed.matches_names_exactly("m"));
+        assert!(clickhouse().matches_names_exactly("m"));
+        assert!(!TargetDialects::default().matches_names_exactly("m"));
     }
 }

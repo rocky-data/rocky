@@ -1776,6 +1776,19 @@ pub struct Model {
 }
 
 impl Model {
+    /// Whether this model comes from a `.sql` or `.rocky` file, so that
+    /// [`Model::file_path`] and the files beside it are its own.
+    ///
+    /// The view Rocky adds for a versioned model's bare name does not: its
+    /// `file_path` is the version declaration. A command that writes the model
+    /// file or its sidecar must check this first, or it overwrites the
+    /// declaration.
+    pub fn has_own_file(&self) -> bool {
+        self.file_path
+            .extension()
+            .is_some_and(|e| e == "sql" || e == "rocky")
+    }
+
     /// Converts to a DagNode for topological sorting.
     pub fn to_dag_node(&self) -> DagNode {
         DagNode {
@@ -2689,9 +2702,100 @@ pub fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
     Some((frontmatter.trim(), sql.trim()))
 }
 
+/// The byte offset in `content` where the SQL after the `---toml` frontmatter
+/// starts: right after the closing `---`. `content[offset..]` keeps the blank
+/// space around the body, unlike [`split_frontmatter`]. `None` when `content`
+/// has no complete frontmatter.
+#[must_use]
+pub fn frontmatter_end(content: &str) -> Option<usize> {
+    let after_start = content.trim_start().strip_prefix("---toml")?;
+    let (_, rest) = after_start.split_once("\n---")?;
+    // `rest` runs to the end of `content`.
+    Some(content.len() - rest.len())
+}
+
+/// `content` with its SQL body replaced by `sql`. The `---toml` frontmatter
+/// and the blank space around the body are kept byte for byte. `None` when
+/// `content` has no frontmatter.
+#[must_use]
+pub fn replace_inline_body(content: &str, sql: &str) -> Option<String> {
+    let (_, body) = split_frontmatter(content)?;
+    // `body` is a slice of `content`, so its address gives its offset.
+    let start = body.as_ptr() as usize - content.as_ptr() as usize;
+    let (before, rest) = content.split_at(start);
+    let newline = if before.ends_with('\n') { "" } else { "\n" };
+    Some(format!("{before}{newline}{sql}{}", &rest[body.len()..]))
+}
+
+/// Whether the model at `model_path` keeps its settings in `---toml`
+/// frontmatter: it is a `.sql` file that opens a frontmatter block, and it has
+/// no `<stem>.toml` sidecar.
+///
+/// A writer must not create a sidecar for such a model. The loader reads a
+/// sidecar in place of the frontmatter, so the model's target, strategy and
+/// tests would stop applying.
+///
+/// # Errors
+///
+/// When the model file is there and cannot be read. A missing file is `false`.
+pub fn settings_are_inline(model_path: &Path) -> std::io::Result<bool> {
+    if model_path.extension().is_none_or(|ext| ext != "sql")
+        || crate::path_presence::entry_is_present(&model_path.with_extension("toml"))
+    {
+        return Ok(false);
+    }
+    match std::fs::read(model_path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
+            .trim_start()
+            .starts_with("---toml")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_inline_body_keeps_everything_around_the_body() {
+        let cases = [
+            (
+                "---toml\nname = \"m\"\n---\n\nSELECT 1\n",
+                "---toml\nname = \"m\"\n---\n\nSELECT 2\n",
+            ),
+            (
+                "\n---toml\r\nname = \"m\"\r\n---\r\nSELECT 1\r\n",
+                "\n---toml\r\nname = \"m\"\r\n---\r\nSELECT 2\r\n",
+            ),
+            // An empty body: the new SQL starts its own line.
+            (
+                "---toml\nname = \"m\"\n---",
+                "---toml\nname = \"m\"\n---\nSELECT 2",
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(
+                replace_inline_body(content, "SELECT 2").as_deref(),
+                Some(expected),
+                "{content:?}"
+            );
+        }
+        assert_eq!(replace_inline_body("SELECT 1\n", "SELECT 2"), None);
+    }
+
+    #[test]
+    fn settings_are_inline_only_without_a_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = dir.path().join("m.sql");
+        assert!(!settings_are_inline(&sql).unwrap(), "no file");
+        std::fs::write(&sql, "SELECT 1 AS id\n").unwrap();
+        assert!(!settings_are_inline(&sql).unwrap(), "bare SQL");
+        std::fs::write(&sql, "\n---toml\nname = \"m\"\n---\nSELECT 1 AS id\n").unwrap();
+        assert!(settings_are_inline(&sql).unwrap(), "frontmatter");
+        std::fs::write(dir.path().join("m.toml"), "name = \"m\"\n").unwrap();
+        assert!(!settings_are_inline(&sql).unwrap(), "sidecar wins");
+    }
 
     /// `declared_model_name` reads one model's name as the loader does:
     /// sidecar first, then inline frontmatter, after `${VAR}` substitution.

@@ -168,7 +168,25 @@ Run the compiler to type-check all models, resolve dependencies, and validate co
 rocky compile --contracts contracts
 ```
 
-The command exits `0`, but this template reports `I003` information notices: the compiler cannot infer every type from `raw__orders.orders`, so it checks a declared type only when it can infer it. It still checks the required output-column names. It also builds the DAG (`customer_orders` depends on `raw_orders`, `revenue_summary` on `customer_orders`).
+```
+  ✓ raw_orders (6 columns)
+  ✓ customer_orders (4 columns)
+  ✓ revenue_summary (5 columns)
+  x warning[W005]: model 'customer_orders' has temporal column(s) (first_order) but no `freshness` block declared
+  help: add a `[freshness]` block to the model sidecar, e.g. `[freshness] warn_after = "1h", time_column = "first_order"`
+
+  x warning[W005]: model 'raw_orders' has temporal column(s) (order_date) but no `freshness` block declared
+  help: add a `[freshness]` block to the model sidecar, e.g. `[freshness] warn_after = "1h", time_column = "order_date"`
+
+  x warning[W005]: model 'revenue_summary' has temporal column(s) (first_order) but no `freshness` block declared
+  help: add a `[freshness]` block to the model sidecar, e.g. `[freshness] warn_after = "1h", time_column = "first_order"`
+
+  Compiled: 3 models, 0 errors, 3 warnings
+```
+
+The command exits `0`. It also builds the DAG (`customer_orders` depends on `raw_orders`, `revenue_summary` on `customer_orders`).
+
+The three `W005` warnings are expected here. A model gets one when it outputs a date or timestamp column and no `[freshness]` setting covers it, so Rocky does not know how old its data may get. They do not stop `rocky run`. In a real project, declare that age in the model's `.toml` file, or once for all models in `rocky.toml`. See [`[freshness]`](/reference/configuration/#freshness).
 
 This pipeline does not support `rocky plan`. Use `rocky emit-sql` to inspect the statements before you run them.
 
@@ -195,8 +213,20 @@ Run `rocky compile --contracts contracts` again:
   x error[E010]: required column 'order_count' missing from model output
   help: add `order_count` to the SELECT, or remove it from `[rules] required`
 
-  Compiled: 3 models, 1 errors, 0 warnings
+  x warning[W005]: model 'customer_orders' has temporal column(s) (first_order) but no `freshness` block declared
+  help: add a `[freshness]` block to the model sidecar, e.g. `[freshness] warn_after = "1h", time_column = "first_order"`
+
+  x warning[W005]: model 'raw_orders' has temporal column(s) (order_date) but no `freshness` block declared
+  help: add a `[freshness]` block to the model sidecar, e.g. `[freshness] warn_after = "1h", time_column = "order_date"`
+
+  x warning[W005]: model 'revenue_summary' has temporal column(s) (first_order) but no `freshness` block declared
+  help: add a `[freshness]` block to the model sidecar, e.g. `[freshness] warn_after = "1h", time_column = "first_order"`
+
+  Compiled: 3 models, 1 errors, 3 warnings
+Error: compilation failed with errors
 ```
+
+The `E010` error is the new part, and the command now exits `1`. The `W005` warnings are the same as before.
 
 Restore the line, then use compile as a gate: `rocky compile --contracts contracts && rocky run`. The two commands read the project separately, so an edit between them can change what runs. For a selected `full_refresh` model, `rocky run --pipeline <NAME> --model <NAME> --contracts contracts` checks the contract in the run's own compile. A failed compile leaves tables from a previous run in `playground.duckdb`, and `rocky preview rows` shows those stored rows.
 
@@ -233,6 +263,14 @@ rocky compile --contracts contracts && rocky run
 rocky preview rows --model revenue_summary   # output columns and up to 100 rows
 ```
 
+### Open the Browser UI
+
+```bash
+rocky serve --ui --open
+```
+
+This opens the project in your default browser: the models and their lineage, and the run you just made. The command also prints the address, and keeps running until you press Ctrl+C. On your own machine the page can also run and apply changes. Add `--read-only` for a view-only page. See [The Browser UI](/guides/browser-ui/).
+
 ## 5. View Column Lineage
 
 Rocky traces data flow at the column level. See the full lineage for a model:
@@ -250,11 +288,11 @@ Columns:
   customer_id <- customer_orders.customer_id (direct)
   total_revenue <- customer_orders.total_revenue (direct)
   order_count <- customer_orders.order_count (direct)
-  avg_order_value (no lineage)
+  avg_order_value <- customer_orders.total_revenue (expression)
   first_order <- customer_orders.first_order (direct)
 ```
 
-`avg_order_value` shows `(no lineage)` because it is a computed expression, `total_revenue / order_count`. The column tracer follows only columns that pass through directly or through an aggregation.
+`avg_order_value` is marked `(expression)` because it is computed, as `total_revenue / order_count`. This list names one source column per output column. `--format dot` shows both.
 
 ### Trace a single column through the entire chain
 
@@ -263,11 +301,24 @@ rocky lineage revenue_summary --column total_revenue
 ```
 
 ```
+Model: revenue_summary
+Upstream: customer_orders
+Downstream:
+
 Column trace: revenue_summary.total_revenue
+Value derivation:
   <- customer_orders.total_revenue (direct)
     <- raw_orders.amount (aggregation: sum)
       <- raw__orders.orders.amount (direct)
+
+Row selection (decides which rows/groups exist):
+  [filter] raw_orders.status -> customer_orders
+  [group_by] raw_orders.customer_id -> customer_orders
+  [having] raw_orders.amount -> customer_orders
+  [filter] customer_orders.order_count -> revenue_summary
 ```
+
+The first part shows where the value comes from. The second part shows the columns that decide which rows and groups exist.
 
 `rocky lineage revenue_summary --format dot | dot -Tsvg -o lineage.svg` renders Graphviz output.
 

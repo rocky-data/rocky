@@ -579,17 +579,7 @@ struct ReaderEdges {
 /// against the produced-target index. Ref-declared dependencies are NOT
 /// included (the semantic graph already carries them).
 fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> Vec<ReaderEdges> {
-    let producers = ProducerIndex::build(
-        compiled.project.models.iter().map(|m| {
-            (
-                m.config.name.as_str(),
-                m.config.target.catalog.as_str(),
-                m.config.target.schema.as_str(),
-                m.config.target.table.as_str(),
-            )
-        }),
-        reading,
-    );
+    let producers = ProducerIndex::of_project(&compiled.project, reading);
 
     compiled
         .project
@@ -607,7 +597,7 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
             let mut firm: Vec<String> = Vec::new();
             let mut catalog_table: Vec<String> = Vec::new();
             for read in lineage.source_tables {
-                match producers.resolve(&read.name.to_lowercase()) {
+                match producers.resolve(&m.config.name, &read.name) {
                     ReadResolution::Edges(models) => firm.extend(models),
                     ReadResolution::CatalogTable {
                         schema_edge,
@@ -1067,6 +1057,51 @@ mod tests {
             "physical reader must be layered after its producer: {layers:?}"
         );
         assert!(layer_of("d") < layer_of("e"));
+    }
+
+    /// #3230: on ClickHouse a read in another case than the seed's target is
+    /// another table, so its reader is not rebuilt.
+    #[test]
+    fn closure_leaves_out_a_reader_of_another_case_on_clickhouse() {
+        use rocky_compiler::compile::{self, CompilerConfig};
+        use rocky_compiler::operand_check::{OperandTarget, TargetDialects};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        for (name, sql) in [
+            ("a", "SELECT 1 AS id"),
+            ("other", "SELECT id FROM s.A"),
+            ("spelled", "SELECT id FROM s.a"),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n\n[target]\ncatalog = \"c\"\nschema = \"s\"\n\
+                     table = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let clickhouse = TargetDialects::uniform(OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        });
+        for (target_dialects, joins) in [(clickhouse, false), (TargetDialects::default(), true)] {
+            let compiled = compile::compile(&CompilerConfig {
+                models_dir: dir.path().to_path_buf(),
+                target_dialects,
+                ..Default::default()
+            })
+            .unwrap();
+            let closure = compute_closure(
+                &["a".to_string()],
+                &compiled,
+                true,
+                &TwoPartReading::SchemaTable,
+            );
+            assert_eq!(closure.contains("other"), joins, "{closure:?}");
+            assert!(closure.contains("spelled"), "{closure:?}");
+        }
     }
 
     /// #2824: a reader that names a seed's target as `catalog.table` joins the

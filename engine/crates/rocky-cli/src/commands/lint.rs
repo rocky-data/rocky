@@ -89,16 +89,60 @@ impl Settings {
     }
 }
 
-/// Lint one SQL text. Returns the enabled findings and whether the AST rules
-/// were skipped because the SQL did not parse.
-fn lint_text(sql: &str, settings: &Settings) -> (Vec<StyleFinding>, bool) {
+/// Split a model file into its `---toml` frontmatter and its SQL. The
+/// frontmatter is TOML, so no style rule may read or rewrite it. The first
+/// part is empty when the file has no complete frontmatter.
+fn split_sql(content: &str) -> (&str, &str) {
+    content.split_at(rocky_core::models::frontmatter_end(content).unwrap_or(0))
+}
+
+/// Lint the SQL of one model file. Returns the enabled findings, positioned
+/// in the file, and whether the AST rules were skipped because the SQL did
+/// not parse.
+fn lint_text(content: &str, settings: &Settings) -> (Vec<StyleFinding>, bool) {
+    let (frontmatter, sql) = split_sql(content);
     let report = style_lint::lint_style(sql);
+    let lines = frontmatter.matches('\n').count() as u64;
+    // The SQL starts on the closing `---` line, after the fence.
+    let first_line_col = frontmatter
+        .rsplit('\n')
+        .next()
+        .map_or(0, |l| l.chars().count() as u64);
     let findings = report
         .findings
         .into_iter()
         .filter(|f| settings.enabled(f.code))
+        .map(|mut f| {
+            if f.line == 1 {
+                f.col += first_line_col;
+            }
+            f.line += lines;
+            f
+        })
         .collect();
     (findings, report.ast_rules_skipped)
+}
+
+/// Fix the SQL of one model file and keep its frontmatter byte for byte.
+/// Returns `None` when there is nothing to write, and `Err` with the reason
+/// when a fix must not be applied.
+fn fix_text(content: &str, settings: &Settings) -> Result<Option<(String, usize)>, &'static str> {
+    let (frontmatter, sql) = split_sql(content);
+    let (fixed_sql, n) = style_lint::fix_style(sql, &|code| settings.enabled(code));
+    if n == 0 || fixed_sql == sql {
+        return Ok(None);
+    }
+    // With no closing `---`, the settings cannot be told apart from the SQL.
+    if frontmatter.is_empty() && content.trim_start().starts_with("---toml") {
+        return Err("has frontmatter with no closing `---`");
+    }
+    // A fix must not break a file the parser could read.
+    let was_parsable = !style_lint::lint_style(sql).ast_rules_skipped;
+    let still_parsable = !style_lint::lint_style(&fixed_sql).ast_rules_skipped;
+    if was_parsable && !still_parsable {
+        return Err("would stop parsing");
+    }
+    Ok(Some((format!("{frontmatter}{fixed_sql}"), n)))
 }
 
 /// Execute `rocky lint`.
@@ -233,20 +277,16 @@ fn lint_paths_displayed(
             std::fs::read_to_string(file).with_context(|| format!("reading {display}"))?;
 
         if fix {
-            let (fixed_sql, n) = style_lint::fix_style(&sql, &|code| settings.enabled(code));
-            if n > 0 && fixed_sql != sql {
-                // A fix must not break a file the parser could read.
-                let was_parsable = !style_lint::lint_style(&sql).ast_rules_skipped;
-                let still_parsable = !style_lint::lint_style(&fixed_sql).ast_rules_skipped;
-                if was_parsable && !still_parsable {
-                    eprintln!("skipped fix: {display} would stop parsing");
-                } else {
-                    std::fs::write(file, &fixed_sql)
+            match fix_text(&sql, settings) {
+                Ok(Some((fixed_content, n))) => {
+                    rocky_core::staged_file::replace_file(file, fixed_content.as_bytes())
                         .with_context(|| format!("writing {display}"))?;
                     fixed += n;
                     files_fixed.push(display.clone());
-                    sql = fixed_sql;
+                    sql = fixed_content;
                 }
+                Ok(None) => {}
+                Err(reason) => eprintln!("skipped fix: {display} {reason}"),
             }
         }
 
@@ -368,6 +408,31 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    /// A rewrite that cannot complete leaves the file whole (#3282). A
+    /// read-only directory stands in for the full disk: an in-place write
+    /// would succeed there, a staged one cannot.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_fix_leaves_the_file_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.sql");
+        std::fs::write(&file, "SELECT 1 AS id  \n").unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        // Root writes into a read-only directory anyway.
+        let root = std::fs::File::create(dir.path().join("probe")).is_ok();
+        let result = lint_paths(std::slice::from_ref(&file), true, &defaults());
+        mode(0o755).unwrap();
+        if !root {
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "SELECT 1 AS id  \n"
+            );
+        }
     }
 
     #[test]
@@ -517,11 +582,13 @@ mod tests {
                     ));
                 }
             }
-            let (fixed, _) = style_lint::fix_style(&sql, &|c| settings.enabled(c));
-            let after = style_lint::lint_style(&fixed);
-            if after.ast_rules_skipped != skipped
-                || after.findings.iter().any(|f| !f.fix.is_empty())
-            {
+            let fixed = match fix_text(&sql, &settings) {
+                Ok(Some((fixed, _))) => fixed,
+                Ok(None) => sql.clone(),
+                Err(reason) => panic!("{}: {reason}", f.display()),
+            };
+            let (after, after_skipped) = lint_text(&fixed, &settings);
+            if after_skipped != skipped || after.iter().any(|f| !f.fix.is_empty()) {
                 bad.push(format!("{}: fix is not clean", f.display()));
             }
         }
@@ -546,6 +613,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `--fix` rewrote frontmatter keys that are also SQL keywords, so the
+    /// loader ignored them (#3281).
+    #[test]
+    fn fix_leaves_frontmatter_byte_for_byte() {
+        let frontmatter = "---toml\nname = \"m\"  \ngroup = \"ingest\"\n\
+                           [target]\ntable = \"t\"\t# join on\n---";
+        let body = "\nSELECT a.id FROM a join b ON a.k = b.k  \n";
+        let content = format!("{frontmatter}{body}");
+        let (fixed, n) = fix_text(&content, &defaults()).unwrap().unwrap();
+        assert_eq!(
+            fixed,
+            format!("{frontmatter}\nSELECT a.id FROM a INNER JOIN b ON a.k = b.k\n")
+        );
+        // `inner` and the trim, then both words recased to the SQL's style.
+        assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn findings_keep_their_position_in_the_file() {
+        let content = "---toml\nname = \"m\"\n---\n\nSELECT *\nFROM t\n";
+        let (findings, skipped) = lint_text(content, &defaults());
+        assert!(!skipped, "the frontmatter must not reach the parser");
+        let at: Vec<_> = findings.iter().map(|f| (f.code, f.line, f.col)).collect();
+        assert_eq!(at, [("S003", 5, 8)]);
+        // SQL on the closing fence line: the column counts the fence.
+        let (findings, _) = lint_text("---toml\n---SELECT * FROM t", &defaults());
+        assert_eq!((findings[0].line, findings[0].col), (2, 11));
+    }
+
+    #[test]
+    fn fix_refuses_frontmatter_with_no_closing_fence() {
+        let content = "---toml\ngroup = \"ingest\"\nSELECT 1 AS id  \n";
+        assert!(fix_text(content, &defaults()).is_err());
     }
 
     #[test]

@@ -357,6 +357,10 @@ impl SqlDialect for SnowflakeSqlDialect {
         true
     }
 
+    fn bare_column_identifier(&self, name: &str) -> String {
+        self.quote_identifier(&name.to_ascii_uppercase())
+    }
+
     fn quote_identifier(&self, name: &str) -> String {
         // Snowflake folds *unquoted* identifiers to UPPER (`id` becomes
         // `ID`); double-quoted identifiers are taken verbatim and
@@ -580,6 +584,13 @@ mod tests {
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
                 .is_err()
         );
+    }
+
+    /// #3202: the quoted column of a target-side `MAX` is upper-cased, as the
+    /// bare name folds.
+    #[test]
+    fn max_aggregate_upper_cases_the_quoted_column() {
+        assert_eq!(dialect().max_aggregate("Loaded_At"), "MAX(\"LOADED_AT\")");
     }
 
     fn dialect() -> SnowflakeSqlDialect {
@@ -1193,7 +1204,7 @@ mod tests {
         let sql = rocky_core::sql_gen::generate_insert_sql(&ir, &dialect(), None, Some(&columns))
             .unwrap();
         assert!(
-            sql.contains("(ID, REGION, \"_loaded_by\")\nSELECT ID, REGION, \"_loaded_by\" FROM ("),
+            sql.contains("(\"ID\", \"REGION\", \"_loaded_by\")\nSELECT \"ID\", \"REGION\", \"_loaded_by\" FROM ("),
             "{sql}"
         );
         assert!(sql.contains("AS \"_loaded_by\""), "{sql}");

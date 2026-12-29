@@ -1501,6 +1501,16 @@ fn unknown_type_reason(
     };
     let source = &*edge.source.model;
     let source_column = &*edge.source.column;
+    let names = crate::with_names::ColumnNames::of(target.parse_dialect().with_names);
+    if matches!(
+        relations.case_twins(model, source, source_column, names),
+        Some((RockyType::Unknown, _))
+    ) {
+        return format!(
+            "`{source}` has several columns named `{source_column}` that differ only in case, \
+             with different types, and Rocky does not know which one the warehouse reads"
+        );
+    }
     // What the read reaches when the SQL runs, as the type checker typed
     // it (#2695): not the model the read's spelling names.
     let input_type = relations
@@ -1560,9 +1570,9 @@ struct ContractScope<'a> {
 /// is typed Unknown: the binding ignores the schema, so the run reaches the
 /// writer's table or the source table, and the compiler cannot tell which.
 fn ambiguous_model_reads(graph: &SemanticGraph, model_name: &str) -> Vec<(String, String)> {
-    let Some(reads) = graph
+    let Some((schema, reads)) = graph
         .model_schema(model_name)
-        .and_then(|schema| schema.reads.as_ref())
+        .and_then(|schema| Some((schema, schema.reads.as_ref()?)))
     else {
         return Vec::new();
     };
@@ -1576,7 +1586,7 @@ fn ambiguous_model_reads(graph: &SemanticGraph, model_name: &str) -> Vec<(String
                 .models
                 .keys()
                 .find(|name| {
-                    *name != writer && rocky_core::physical_edges::fold_identifier(name) == *key
+                    *name != writer && crate::semantic::read_key(name, schema.exact_names) == *key
                 })
                 .map(|name| (name.clone(), writer.clone()))
         })
@@ -1676,6 +1686,7 @@ fn validate_all_contracts(
                 contract,
                 &repeated,
                 schema_complete,
+                crate::duplicate_output::contract_name_case(target),
             ));
         } else {
             all_diags.push(Diagnostic::warning(
@@ -1898,6 +1909,62 @@ mod tests {
             }),
             "the selected contract must produce E010 on the owned compile result"
         );
+    }
+
+    /// A contract or `time_column` that names a column of a joined relation the
+    /// star does not return is refused (#3286).
+    #[test]
+    fn a_column_no_star_returns_fails_the_contract_and_time_column() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("models");
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        std::fs::create_dir_all(&contracts_dir).expect("contracts dir");
+        let write = |path: std::path::PathBuf, text: &str| {
+            std::fs::write(path, text).expect("write fixture");
+        };
+        write(
+            models_dir.join("_defaults.toml"),
+            "[target]\ncatalog = \"analytics\"\nschema = \"marts\"\n",
+        );
+        for (name, sql) in [("i", "SELECT 1 AS a"), ("j", "SELECT 2 AS b")] {
+            write(
+                models_dir.join(format!("{name}.toml")),
+                &format!("name = \"{name}\"\n"),
+            );
+            write(models_dir.join(format!("{name}.sql")), sql);
+        }
+        write(
+            models_dir.join("m.toml"),
+            "name = \"m\"\n[strategy]\ntype = \"time_interval\"\n\
+             time_column = \"b\"\ngranularity = \"day\"\n",
+        );
+        write(
+            contracts_dir.join("m.contract.toml"),
+            "[rules]\nrequired = [\"b\"]\nprotected = [\"b\"]\n",
+        );
+        let config = CompilerConfig {
+            models_dir: models_dir.clone(),
+            ..Default::default()
+        };
+        let codes = |select: &str| {
+            write(
+                models_dir.join("m.sql"),
+                &format!(
+                    "SELECT {select} FROM i JOIN j ON true \
+                     WHERE i.a >= @start_date AND i.a < @end_date\n"
+                ),
+            );
+            let result = compile(&config).expect("diagnostic-bearing compile");
+            ["E010", "E013", "E020"].map(|code| {
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.model == "m" && d.code.as_ref() == code)
+            })
+        };
+        assert_eq!(codes("i.*"), [true; 3]);
+        assert_eq!(codes("i.*, j.b"), [false; 3]);
     }
 
     #[test]
@@ -3187,6 +3254,346 @@ mod tests {
             result.diagnostics
         );
         assert!(result.has_errors);
+    }
+
+    /// #3264: on ClickHouse `id` and `ID` are two columns. The compile accepts
+    /// both, and a contract that declares `id` does not declare `ID`.
+    #[test]
+    fn a_clickhouse_contract_tells_case_twins_apart_through_compile() {
+        use crate::operand_check::{OperandDialect, OperandTarget};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("models");
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        std::fs::create_dir_all(&contracts_dir).expect("contracts dir");
+        write_flat_models(&models_dir, 2);
+        std::fs::write(models_dir.join("m00.sql"), "SELECT 1 AS id, 2 AS ID\n").expect("sql");
+        let codes = |target: OperandTarget, contract: &str| {
+            std::fs::write(contracts_dir.join("m00.contract.toml"), contract).expect("contract");
+            let config = CompilerConfig {
+                models_dir: models_dir.clone(),
+                contracts_dir: Some(contracts_dir.clone()),
+                target_dialects: TargetDialects::uniform(target),
+                ..Default::default()
+            };
+            codes_for(&compile(&config).expect("compile"), "m00")
+        };
+        let clickhouse = || OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        };
+        let has = |codes: &[String], code: &str| codes.iter().any(|c| c == code);
+
+        let id = "[[columns]]\nname = \"id\"\n[rules]\nno_extra_columns = true\n";
+        let found = codes(clickhouse(), id);
+        assert!(has(&found, "E063"), "{found:?}");
+        assert!(!has(&found, "E062") && !has(&found, "W002"), "{found:?}");
+        let both = format!("[[columns]]\nname = \"ID\"\n{id}");
+        let found = codes(clickhouse(), &both);
+        for code in ["E061", "E062", "E063", "W002", "W010"] {
+            assert!(!has(&found, code), "{found:?}");
+        }
+        // DuckDB reads the two as one name.
+        let found = codes(Some(OperandDialect::DuckDb).into(), id);
+        assert!(has(&found, "E062"), "{found:?}");
+    }
+
+    /// #3280: a source schema cached under another case is another table on
+    /// ClickHouse, so it proves no ambiguity there.
+    #[test]
+    fn a_source_schema_in_another_case_gives_no_e029_on_clickhouse() {
+        use crate::operand_check::{OperandDialect, OperandTarget};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        write_flat_models(&models_dir, 0);
+        std::fs::write(models_dir.join("m.toml"), "name = \"m\"\n").expect("sidecar");
+        let column = |name: &str| TypedColumn {
+            name: name.to_string(),
+            data_type: RockyType::Int64,
+            nullable: false,
+        };
+        let source = || vec![column("id"), column("amount")];
+        let found = |read: &str, target: OperandTarget| {
+            std::fs::write(
+                models_dir.join("m.sql"),
+                format!("SELECT o.id, amount FROM {read} AS o JOIN main.other AS t ON o.id = t.id"),
+            )
+            .expect("sql");
+            let result = compile(&CompilerConfig {
+                models_dir: models_dir.clone(),
+                target_dialects: TargetDialects::uniform(target),
+                source_schemas: HashMap::from([
+                    ("main.orders".to_string(), source()),
+                    ("main.other".to_string(), source()),
+                ]),
+                ..Default::default()
+            })
+            .expect("compile");
+            codes_for(&result, "m").iter().any(|c| c == "E029")
+        };
+        let clickhouse = || OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        };
+        assert!(
+            found("main.orders", clickhouse()),
+            "the cached table itself"
+        );
+        assert!(!found("main.Orders", clickhouse()), "another table");
+        assert!(
+            found("main.Orders", Some(OperandDialect::DuckDb).into()),
+            "DuckDB ignores case"
+        );
+    }
+
+    /// #3271: with every target ClickHouse, the column checks match names as
+    /// spelled. Each case runs on DuckDB too, which reads `id` and `ID` as
+    /// one name.
+    #[test]
+    fn column_checks_tell_case_twins_apart_only_on_clickhouse() {
+        use crate::operand_check::{OperandDialect, OperandTarget};
+
+        let run = |upstream: &[(&str, &str)], sql: &str, sidecar: &str, clickhouse: bool| {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let models_dir = tmp.path().join("models");
+            std::fs::create_dir_all(&models_dir).expect("models dir");
+            write_flat_models(&models_dir, 0);
+            let all = upstream.iter().copied().chain([("m", sql)]);
+            for (name, sql) in all {
+                let extra = if name == "m" { sidecar } else { "" };
+                std::fs::write(
+                    models_dir.join(format!("{name}.toml")),
+                    format!("name = \"{name}\"\n{extra}"),
+                )
+                .expect("sidecar");
+                std::fs::write(models_dir.join(format!("{name}.sql")), sql).expect("sql");
+            }
+            let target = if clickhouse {
+                OperandTarget::Targets {
+                    dialects: Vec::new(),
+                    unruled: vec!["clickhouse".to_string()],
+                }
+            } else {
+                Some(OperandDialect::DuckDb).into()
+            };
+            compile(&CompilerConfig {
+                models_dir,
+                target_dialects: TargetDialects::uniform(target),
+                ..Default::default()
+            })
+            .expect("compile")
+        };
+        let has =
+            |result: &CompileResult, code: &str| codes_for(result, "m").iter().any(|c| c == code);
+        // Whether the code is reported on ClickHouse, and on DuckDB.
+        let both = |upstream: &[(&str, &str)], sql: &str, sidecar: &str, code: &str| {
+            (
+                has(&run(upstream, sql, sidecar, true), code),
+                has(&run(upstream, sql, sidecar, false), code),
+            )
+        };
+
+        let twins = [("u", "SELECT 1 AS id, 2 AS ID, 1 AS k")];
+        // E044: `ID` is not the grouped `id`.
+        let found = both(
+            &twins,
+            "SELECT id, ID, COUNT(*) AS n FROM u GROUP BY id",
+            "",
+            "E044",
+        );
+        assert_eq!(found, (true, false), "E044");
+        // E029: a bare `id` has one owner.
+        let sides = [
+            ("a", "SELECT 1 AS id, 1 AS k"),
+            ("b", "SELECT 1 AS ID, 1 AS k"),
+        ];
+        let found = both(&sides, "SELECT id FROM a JOIN b ON a.k = b.k", "", "E029");
+        assert_eq!(found, (false, true), "E029");
+
+        // E046: `TS` is not the output column `ts`.
+        let incremental = |watermark: &str| {
+            format!("[strategy]\ntype = \"incremental\"\ntimestamp_column = \"{watermark}\"\n")
+        };
+        let events = [("u", "SELECT CAST('2024-01-01' AS TIMESTAMP) AS ts")];
+        let found = both(
+            &events,
+            "SELECT ts FROM u WHERE @incremental_filter",
+            &incremental("TS"),
+            "E046",
+        );
+        assert_eq!(found, (true, false), "E046 absent watermark");
+        // E046: beside `TS`, `ts` still passes straight through.
+        let events = [(
+            "u",
+            "SELECT CAST('2024-01-01' AS TIMESTAMP) AS ts, \
+             CAST('2024-01-01' AS TIMESTAMP) AS TS",
+        )];
+        let found = both(&events, "SELECT ts, TS FROM u", &incremental("ts"), "E046");
+        assert_eq!(found, (false, true), "E046 passthrough");
+
+        // W024: a filter on `DAY` does not bound `day`.
+        let days = [(
+            "u",
+            "SELECT CAST(NULL AS DATE) AS day, CAST('2024-01-01' AS DATE) AS DAY",
+        )];
+        let interval = "[strategy]\ntype = \"time_interval\"\ntime_column = \"day\"\n\
+                        granularity = \"day\"\n";
+        let sql = "SELECT day FROM u WHERE DAY >= @start_date AND DAY < @end_date";
+        assert_eq!(both(&days, sql, interval, "W024"), (true, false), "W024");
+
+        // `* EXCEPT (id)` keeps `ID`.
+        let names = |clickhouse: bool| {
+            let result = run(&twins, "SELECT * EXCEPT (id) FROM u", "", clickhouse);
+            result.type_check.typed_models["m"]
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(true), ["ID", "k"], "EXCEPT");
+        assert_eq!(names(false), ["k"], "EXCEPT");
+
+        // The column list is provable beside case twins.
+        let complete = |upstream: &[(&str, &str)], sql: &str, sidecar: &str, ch: bool| {
+            run(upstream, sql, sidecar, ch)
+                .semantic_graph
+                .model_schema("m")
+                .expect("m")
+                .schema_is_complete()
+        };
+        let star = "SELECT * FROM u";
+        assert!(complete(&twins, star, "", true), "SELECT *");
+        assert!(!complete(&twins, star, "", false), "SELECT *");
+        let key = "[[surrogate_key]]\nname = \"SK\"\ncolumns = [\"sk\"]\n";
+        assert!(complete(&[], "SELECT 1 AS sk", key, true), "surrogate_key");
+        assert!(
+            !complete(&[], "SELECT 1 AS sk", key, false),
+            "surrogate_key"
+        );
+    }
+
+    /// #3271: what type inference claims beside case twins of one source on
+    /// ClickHouse. `E022` reads the nullable bit of the column as spelled, and
+    /// a star keeps the types of the columns it keeps.
+    #[test]
+    fn type_inference_beside_case_twins_on_clickhouse() {
+        let run = |source: &[(&str, RockyType, bool)], sidecar: &str, sql: &str| {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let models_dir = tmp.path().join("models");
+            std::fs::create_dir_all(&models_dir).expect("models dir");
+            write_flat_models(&models_dir, 0);
+            std::fs::write(
+                models_dir.join("m.toml"),
+                format!("name = \"m\"\n{sidecar}"),
+            )
+            .expect("sidecar");
+            std::fs::write(models_dir.join("m.sql"), sql).expect("sql");
+            let source = source
+                .iter()
+                .map(|(name, data_type, nullable)| TypedColumn {
+                    name: (*name).to_string(),
+                    data_type: data_type.clone(),
+                    nullable: *nullable,
+                })
+                .collect();
+            compile(&CompilerConfig {
+                models_dir,
+                source_schemas: HashMap::from([("raw.u".to_string(), source)]),
+                target_dialects: TargetDialects::uniform(
+                    crate::operand_check::OperandTarget::Targets {
+                        dialects: Vec::new(),
+                        unruled: vec!["clickhouse".to_string()],
+                    },
+                ),
+                ..Default::default()
+            })
+            .expect("compile")
+        };
+        let interval = "[strategy]\ntype = \"time_interval\"\n\
+                        time_column = \"day\"\ngranularity = \"day\"\n";
+        let e022 = |day_nullable: bool, sql: &str| {
+            let source = [
+                ("day", RockyType::Date, day_nullable),
+                ("DAY", RockyType::Date, !day_nullable),
+                ("k", RockyType::Int64, false),
+            ];
+            codes_for(&run(&source, interval, sql), "m")
+                .iter()
+                .any(|c| c == "E022")
+        };
+        for sql in [
+            "SELECT day, k FROM raw.u WHERE DAY >= @start_date AND DAY < @end_date",
+            "SELECT u.day, u.k FROM raw.u AS u \
+             WHERE u.DAY >= @start_date AND u.DAY < @end_date",
+        ] {
+            assert!(!e022(false, sql), "NOT NULL day: {sql}");
+            assert!(e022(true, sql), "nullable day: {sql}");
+        }
+        // `DAY AS day` renames by case only. The filter rejects a NULL `DAY`,
+        // whether it names the column or the alias.
+        let renamed = |day_nullable: bool, select: &str, filter: &str| {
+            let sql = format!(
+                "SELECT {select}, u.k FROM raw.u AS u \
+                 WHERE {filter} >= @start_date AND {filter} < @end_date"
+            );
+            e022(day_nullable, &sql)
+        };
+        assert!(!renamed(false, "DAY AS day", "DAY"), "rename, column");
+        assert!(
+            !renamed(false, "u.DAY AS day", "u.DAY"),
+            "rename, qualified"
+        );
+        assert!(!renamed(false, "DAY AS day", "day"), "rename, alias");
+        // `u.day` is never the alias: it is the other column.
+        assert!(renamed(false, "u.DAY AS day", "u.day"), "rename, twin");
+        // A bare name does not match a qualified projection.
+        assert!(renamed(false, "u.DAY AS day", "day"), "rename, bare filter");
+        // A subtotal row has a NULL key, whatever the column's own bit is.
+        let sql = "SELECT day, COUNT(*) AS n FROM raw.u \
+                   WHERE DAY >= @start_date AND DAY < @end_date GROUP BY ROLLUP(day)";
+        assert!(e022(false, sql), "ROLLUP");
+
+        // `* EXCEPT (id)` keeps `ID` and `k`, with their types.
+        let source = [
+            ("id", RockyType::Int64, false),
+            ("ID", RockyType::String, false),
+            ("k", RockyType::Int64, false),
+        ];
+        // Each column as `name type`, with `?` for a nullable one.
+        let types = |sql: &str| -> Vec<String> {
+            run(&source, "", sql).type_check.typed_models["m"]
+                .iter()
+                .map(|c| {
+                    let null = if c.nullable { "?" } else { "" };
+                    format!("{} {:?}{null}", c.name, c.data_type)
+                })
+                .collect()
+        };
+        assert_eq!(
+            types("SELECT * EXCEPT (id) FROM raw.u"),
+            ["ID String", "k Int64"],
+            "EXCEPT types"
+        );
+        // An outer star keeps what the inner star kept.
+        assert_eq!(
+            types("WITH c AS (SELECT * EXCEPT (id) FROM raw.u) SELECT * FROM c"),
+            ["ID String", "k Int64"],
+            "stacked stars"
+        );
+        // `REPLACE` recomputes the column as spelled, and can name both. A
+        // recomputed column has no known type.
+        assert_eq!(
+            types("SELECT * REPLACE (TRUE AS id) FROM raw.u"),
+            ["id Unknown?", "ID String", "k Int64"],
+            "REPLACE one"
+        );
+        assert_eq!(
+            types("SELECT * REPLACE (TRUE AS id, 1 AS ID) FROM raw.u"),
+            ["id Unknown?", "ID Unknown?", "k Int64"],
+            "REPLACE both"
+        );
     }
 
     /// #2620: `E064` reads every model's name, so adding a model changes the

@@ -66,6 +66,16 @@ Rocky refuses a name longer than 63 bytes. PostgreSQL would cut it short without
 
 A name that is also a reserved word, such as `order`, fails at the server. The column names a `merge` writes are the exception: Rocky quotes them, in lower case.
 
+A `merge`, or an `incremental` model with a `unique_key`, can also write a column stored in mixed case, such as `"Name"`. Rocky reads the target's columns and writes the stored spelling:
+
+- The model must output the column in that same spelling.
+- If the run writes two columns that differ only in case, the target must store both. Otherwise both would go to one column, so the run fails and names them.
+- The `timestamp_column` of an `incremental` model can be stored in mixed case. `MAX(...)` and the filter use the stored spelling.
+- A name the server already resolves bare stays bare. So a target that holds `ts`, or both `ts` and `"Ts"`, still reads `ts` for `timestamp_column = "Ts"`.
+- The column behind `@incremental_filter` is an input column. While the target's watermark column is read bare, the input column stays bare if the input has it. Otherwise Rocky tries the stored spelling of the target's column, or `filter_column` as you wrote it. If the model renames the column, set `filter_column` to the input spelling, such as `"Ts"`. Rocky tests the name with a zero-row query. Only an undefined-column error (`42703`) means the input lacks the name. On any other failure, such as a timeout, the model fails before it loads a row.
+- Rocky adds a new column to the target in the model's spelling.
+- A column the target already holds in another case is not renamed. If the model outputs `"Name"` and the target holds `name`, a MERGE or an append that names its columns fails. Rename the column in the warehouse. An append in the target's column order is positional and works.
+
 ## How each strategy runs
 
 Rocky sends a write that needs more than one statement as one string, which PostgreSQL runs as one transaction. The write commits fully or not at all, even on a pooled connection.
@@ -95,9 +105,11 @@ By default `strategy = "merge"` renders standard `MERGE INTO <t> AS t USING (<mo
 
 `ON CONFLICT` needs a unique index on exactly the `unique_key` columns. Rocky creates one in the same transaction (`CREATE UNIQUE INDEX IF NOT EXISTS <table>__rocky_mk_<hash>`), so a table Rocky built works on the first merge. If the table already holds duplicate keys, the index build fails and the merge stops: an upsert by those keys is undefined.
 
+The `<hash>` covers the key columns as stored. If `unique_key = ["ID"]` first meant `id` and the target later gains `"ID"`, Rocky builds a second index on `"ID"`. The index on `id` stays. Drop it if `id` no longer has to be unique.
+
 Snapshots use `MERGE`, so `merge_mode = "on_conflict"` refuses snapshot pipelines.
 
-`rocky plan` and `rocky emit-sql` read `merge_mode` from the adapter block, so the preview matches what `rocky run` executes.
+`rocky plan` and `rocky emit-sql` read `merge_mode` from the adapter block, so the preview has the same form as the statement `rocky run` executes. The preview does not read the target, so it writes a mixed-case column in lower case. `rocky estimate` reads the target, so its `EXPLAIN` uses the stored spelling. It does not read the model's input, so an `@incremental_filter` column takes the target's spelling.
 
 ## Schema drift
 

@@ -9,7 +9,7 @@ Part of the `rocky-release` skill. Read `../SKILL.md` first.
 | Engine | `git` + `gh` CLI | plus `cargo`, `cargo-zigbuild` + `zig` (or Docker) for local Linux cross-compile |
 | SDK | `git` + `gh` CLI; PyPI OIDC trusted-publisher configured on the project | `uv` + `gh`; `--publish` needs `UV_PUBLISH_TOKEN` or `~/.pypirc` |
 | Dagster | `git` + `gh` CLI; PyPI OIDC trusted-publisher configured on the project | `uv` + `gh`; `--publish` needs `UV_PUBLISH_TOKEN` or `~/.pypirc` |
-| VS Code | `git` + `gh` CLI; `VSCE_PAT` configured as a repo secret | `npm`, `npx` + `gh`; `--publish` needs `VSCE_PAT` in the shell environment |
+| VS Code | `git` + `gh` CLI; `VSCE_PAT` configured as a secret of the `release` environment | `npm`, `npx` + `gh`; `--publish` needs `VSCE_PAT` in the shell environment |
 
 `gh` must be authenticated against `rocky-data/rocky` with release-write permission for all paths.
 

@@ -269,17 +269,27 @@ fn unattributed_mention(
     // A reference qualified by a top-level alias that resolves to some
     // *other* physical relation is provably not the removed column. Anything
     // else with the column's name is a mention lineage did not attribute.
+    // The qualifier has lost its quotes, so in `t1 AS "O" JOIN upstream AS o`
+    // it may name either relation (#3183). The mention is ruled out only when
+    // every relation it may name is another table: a sub-query or a `WITH`
+    // name may read the upstream.
+    let is_other = |t: &rocky_sql::lineage::TableReference| {
+        t.binding == rocky_sql::lineage::TableBinding::Physical
+            && t.name != "(subquery)"
+            && !names_upstream(&t.name)
+    };
     let other_relation = |qualifier: &str| {
         lineage.source_tables.iter().any(|t| {
-            t.binding == rocky_sql::lineage::TableBinding::Physical
-                && t.name != "(subquery)"
-                && !names_upstream(&t.name)
-                && (t
-                    .alias
+            is_other(t)
+                && t.alias
                     .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
-                    || (t.alias.is_none() && t.name.eq_ignore_ascii_case(qualifier)))
-        })
+                    .unwrap_or(&t.name)
+                    .eq_ignore_ascii_case(qualifier)
+        }) && lineage
+            .source_tables
+            .iter()
+            .filter(|t| t.answers_to(qualifier))
+            .all(is_other)
     };
     let ambiguous = refs.iter().find(|r| {
         r.column.eq_ignore_ascii_case(column) && !r.qualifier.as_deref().is_some_and(other_relation)
@@ -786,6 +796,60 @@ mod tests {
             ..Default::default()
         })
         .expect("the project compiles")
+    }
+
+    /// #3183: `o.status` in a sub-query has no lineage edge. The qualifier
+    /// has lost its quotes, so it may name `other` (`AS "O"`) or the upstream
+    /// (`AS o`): neither is proven, and the consumer stays listed. The same
+    /// holds where a sub-query or `WITH` name reads the upstream.
+    #[test]
+    fn a_mention_through_a_shared_name_is_an_unknown_consumer() {
+        use rocky_compiler::operand_check::OperandDialect;
+        let orders = "SELECT 1 AS id, 'x' AS status";
+        let before = "SELECT o.status AS s FROM orders AS o";
+        let compile = |side: &str, mart: &str, orders: &str| {
+            let tmp = TempDir::new().unwrap();
+            compile_on(
+                &tmp.path().join(side),
+                &[
+                    ("orders", orders),
+                    ("other", "SELECT 1 AS id, 'x' AS status"),
+                    ("mart", mart),
+                ],
+                OperandDialect::Postgres,
+            )
+        };
+        let base = compile("base", before, orders);
+        let consumers = |after: &str| {
+            let head = compile("head", after, "SELECT 1 AS id");
+            classify_removed_column_consumers("orders", "status", Some(&base), Some(&head))
+        };
+        // The upstream itself, a sub-query over it and a `WITH` name over it.
+        for (with, read, name) in [
+            ("", "orders AS o", "o"),
+            ("", "(SELECT * FROM orders) AS o", "o"),
+            ("WITH c AS (SELECT * FROM orders) ", "c AS o", "o"),
+            ("WITH \"O\" AS (SELECT * FROM orders) ", "\"O\"", "\"O\""),
+        ] {
+            let alias = if name == "o" { "\"O\"" } else { "o" };
+            for from in [
+                format!("other AS {alias} CROSS JOIN {read}"),
+                format!("{read} CROSS JOIN other AS {alias}"),
+            ] {
+                let after = format!(
+                    "{with}SELECT 1 AS s FROM {from} WHERE EXISTS (SELECT 1 WHERE {name}.status = 'x')"
+                );
+                let impacts = consumers(&after);
+                assert_eq!(impacts.len(), 1, "{after}: {impacts:?}");
+                assert_eq!(impacts[0].status, ConsumerImpactStatus::Unknown, "{after}");
+            }
+        }
+        // Every relation the name may mean is another table: ruled out.
+        let after = "SELECT 1 AS s FROM other AS \"O\" CROSS JOIN other AS o \
+                     CROSS JOIN orders AS p WHERE EXISTS (SELECT 1 WHERE o.status = 'x')";
+        let impacts = consumers(after);
+        assert_eq!(impacts.len(), 1, "{impacts:?}");
+        assert_eq!(impacts[0].status, ConsumerImpactStatus::Repaired);
     }
 
     /// #2696: on Snowflake, `FROM "orders"` after `WITH orders`, and `FROM

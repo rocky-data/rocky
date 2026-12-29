@@ -25,7 +25,9 @@
 //!
 //! The column names inside a `MERGE` (or `ON CONFLICT`) are the exception:
 //! they are quoted in their lower-cased form, so a reserved word works and a
-//! name resolves as its bare spelling did.
+//! name resolves as its bare spelling did. The runner passes the target's
+//! stored spelling, already quoted, for a column the lower-cased form does
+//! not reach (`"Name"`).
 //!
 //! **Multi-statement strings.** Where a write needs several statements to be
 //! atomic (full refresh, `time_interval` overwrite, materialized-view
@@ -182,7 +184,8 @@ fn select_clause(
             for col in cols {
                 check_identifier(col, max_bytes, dialect)?;
             }
-            format!("SELECT {}", cols.join(", "))
+            let quoted: Vec<String> = cols.iter().map(|c| merge_column(c)).collect();
+            format!("SELECT {}", quoted.join(", "))
         }
     };
     if metadata.is_empty() {
@@ -204,7 +207,7 @@ fn select_clause(
             "CAST({} AS {}) AS {}",
             m.value(),
             m.data_type(),
-            m.name()
+            merge_column(m.name())
         ));
     }
     Ok(format!("{base}, {}", meta_cols.join(", ")))
@@ -215,8 +218,9 @@ fn watermark_where(
     last_watermark: Option<&chrono::DateTime<chrono::Utc>>,
 ) -> AdapterResult<String> {
     validation::validate_identifier(timestamp_col).map_err(AdapterError::new)?;
+    let column = merge_column(timestamp_col);
     Ok(format!(
-        "WHERE {timestamp_col} > {}",
+        "WHERE {column} > {}",
         watermark_literal(last_watermark)
     ))
 }
@@ -230,7 +234,7 @@ fn watermark_hold_back(
 ) -> AdapterResult<String> {
     validation::validate_identifier(timestamp_col).map_err(AdapterError::new)?;
     Ok(hold_back_predicate(
-        timestamp_col,
+        &merge_column(timestamp_col),
         &watermark_literal(Some(held_max)),
         nulls,
     ))
@@ -293,9 +297,52 @@ fn list_tables(dialect: &dyn SqlDialect, catalog: &str, schema: &str) -> Adapter
 ///
 /// Quoting makes a reserved word (`order`) usable. Lower-casing first keeps
 /// the resolution a bare name had, so `unique_key = ["ID"]` still finds `id`.
-/// A column stored as `"Name"` is not reachable either way.
+/// A name already in quotes comes from [`stored_column_spelling`] and keeps
+/// its case.
 fn merge_column(name: &str) -> String {
+    if stored_name(name).len() < name.len() {
+        return name.to_string();
+    }
     format!("\"{}\"", name.to_ascii_lowercase())
+}
+
+/// Whether two names render as the same column: bare names fold to lower
+/// case, stored spellings keep theirs.
+fn same_merge_column(a: &str, b: &str) -> bool {
+    merge_column(a) == merge_column(b)
+}
+
+/// `name` without the quotes [`stored_column_spelling`] added.
+fn stored_name(name: &str) -> &str {
+    name.strip_prefix('"')
+        .and_then(|n| n.strip_suffix('"'))
+        .unwrap_or(name)
+}
+
+/// [`SqlDialect::stored_column_spelling`] for PostgreSQL and Redshift.
+///
+/// The column stored exactly as `name` wins, so `"Name"` and `"NAME"` stay
+/// two columns. Otherwise `None` while the lower-cased name is a column, and
+/// else the only column that differs from `name` in case. A stored spelling
+/// is quoted unless it is already lower case. So a name renders unchanged
+/// unless the target stores a column in mixed case.
+///
+/// Two names can reach one column. The runner refuses that before it renders,
+/// because [`merge_columns`] lists a column once.
+fn stored_column_spelling(name: &str, stored: &[&str]) -> Option<String> {
+    let folded = name.to_ascii_lowercase();
+    let hit = if stored.contains(&name) {
+        name
+    } else if stored.contains(&folded.as_str()) {
+        return None;
+    } else {
+        let mut found = stored.iter().filter(|c| c.eq_ignore_ascii_case(name));
+        match (found.next(), found.next()) {
+            (Some(only), None) => only,
+            _ => return None,
+        }
+    };
+    (hit != folded).then(|| format!("\"{hit}\""))
 }
 
 /// The MERGE column plan shared by every rendering: the INSERT list is every
@@ -319,7 +366,7 @@ fn merge_columns(
         ));
     }
     for key in keys {
-        check_identifier(key, max_bytes, dialect)?;
+        check_identifier(stored_name(key), max_bytes, dialect)?;
     }
     let ColumnSelection::Explicit(cols) = update_cols else {
         return Err(AdapterError::msg(format!(
@@ -330,17 +377,17 @@ fn merge_columns(
     let mut insert = Vec::with_capacity(cols.len() + keys.len());
     let mut update = Vec::with_capacity(cols.len());
     for col in cols {
-        check_identifier(col, max_bytes, dialect)?;
-        let is_key = keys.iter().any(|k| k.eq_ignore_ascii_case(col));
-        if !insert.iter().any(|c: &String| c.eq_ignore_ascii_case(col)) {
+        check_identifier(stored_name(col), max_bytes, dialect)?;
+        let is_key = keys.iter().any(|k| same_merge_column(k, col));
+        if !insert.iter().any(|c: &String| same_merge_column(c, col)) {
             insert.push(col.to_string());
         }
-        if !is_key && !update.iter().any(|c: &String| c.eq_ignore_ascii_case(col)) {
+        if !is_key && !update.iter().any(|c: &String| same_merge_column(c, col)) {
             update.push(col.to_string());
         }
     }
     for key in keys {
-        if !insert.iter().any(|c| c.eq_ignore_ascii_case(key)) {
+        if !insert.iter().any(|c| same_merge_column(c, key)) {
             insert.push(key.to_string());
         }
     }
@@ -353,12 +400,14 @@ fn merge_columns(
 /// Name of the unique index `merge_mode = "on_conflict"` maintains:
 /// `<table prefix>__rocky_mk_<hash>`, at most 63 bytes so PostgreSQL never
 /// truncates it. The key list is part of the hash, so a changed
-/// `unique_key` builds a new index instead of reusing a mismatched one.
+/// `unique_key` builds a new index instead of reusing a mismatched one. A
+/// stored spelling is hashed with its quotes: `"ID"` is another column than
+/// the `id` a bare `ID` means (#3276).
 fn merge_key_index_name(table: &str, keys: &[Arc<str>]) -> String {
     // FNV-1a over table + keys: stable across releases, no dependency.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in std::iter::once(table)
-        .chain(keys.iter().map(|k| &**k))
+        .chain(keys.iter().map(AsRef::as_ref))
         .flat_map(|part| part.bytes().chain(std::iter::once(0u8)))
     {
         hash ^= u64::from(byte);
@@ -438,6 +487,27 @@ impl SqlDialect for PostgresDialect {
 
     fn insert_into(&self, target: &str, select_sql: &str) -> String {
         format!("INSERT INTO {target}\n{select_sql}")
+    }
+
+    fn stored_column_spelling(&self, name: &str, stored: &[&str]) -> Option<String> {
+        stored_column_spelling(name, stored)
+    }
+
+    fn merge_column_identifier(&self, name: &str) -> String {
+        merge_column(name)
+    }
+
+    fn stored_column_identifier(&self, name: &str) -> String {
+        self.quote_identifier(name)
+    }
+
+    fn add_column_sql(&self, table_ref: &str, column: &str, data_type: &str) -> String {
+        let column = self.stored_column_identifier(column);
+        format!("ALTER TABLE {table_ref} ADD COLUMN {column} {data_type}")
+    }
+
+    fn needs_stored_column_spelling(&self) -> bool {
+        true
     }
 
     fn merge_into(
@@ -753,6 +823,27 @@ impl SqlDialect for RedshiftDialect {
         format!("INSERT INTO {target}\n{select_sql}")
     }
 
+    fn stored_column_spelling(&self, name: &str, stored: &[&str]) -> Option<String> {
+        stored_column_spelling(name, stored)
+    }
+
+    fn merge_column_identifier(&self, name: &str) -> String {
+        merge_column(name)
+    }
+
+    fn stored_column_identifier(&self, name: &str) -> String {
+        self.quote_identifier(name)
+    }
+
+    fn add_column_sql(&self, table_ref: &str, column: &str, data_type: &str) -> String {
+        let column = self.stored_column_identifier(column);
+        format!("ALTER TABLE {table_ref} ADD COLUMN {column} {data_type}")
+    }
+
+    fn needs_stored_column_spelling(&self) -> bool {
+        true
+    }
+
     /// Redshift MERGE: `MERGE INTO target USING source [AS alias] ON …` with
     /// no target alias, and BOTH `WHEN MATCHED` and `WHEN NOT MATCHED`
     /// required. With no non-key column to update there is no valid matched
@@ -1002,12 +1093,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250' OR \"_loaded_at\" IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -1027,12 +1118,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250' OR \"_loaded_at\" IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -1159,6 +1250,22 @@ mod tests {
             )
         );
         assert!(index.starts_with("t__rocky_mk_"), "{index}");
+    }
+
+    /// #3202: the explicit select list and the preview name quote the
+    /// lower-cased name, as the MERGE does.
+    #[test]
+    fn select_clause_quotes_columns_in_their_folded_form() {
+        let dialects: [Box<dyn SqlDialect>; 2] = [
+            Box::new(PostgresDialect::new()),
+            Box::new(RedshiftDialect::new()),
+        ];
+        for d in dialects {
+            let sql = d.select_clause(&explicit(&["ID", "Order"]), &[]).unwrap();
+            assert_eq!(sql, r#"SELECT "id", "order""#);
+            assert_eq!(d.merge_column_identifier("Order"), r#""order""#);
+            assert_eq!(d.bare_column_identifier("Order"), r#""order""#);
+        }
     }
 
     /// #3194: MERGE columns are quoted, so a reserved word works. They are
@@ -1452,7 +1559,7 @@ mod tests {
         let ok = vec![MetadataColumn::new("_loaded_by", "VARCHAR", "NULL").unwrap()];
         assert_eq!(
             pg.select_clause(&explicit(&["id"]), &ok).unwrap(),
-            "SELECT id, CAST(NULL AS VARCHAR) AS _loaded_by"
+            r#"SELECT "id", CAST(NULL AS VARCHAR) AS "_loaded_by""#
         );
         let hostile = vec![MetadataColumn::new_unchecked(
             "_loaded_by",
@@ -1477,12 +1584,21 @@ mod tests {
             PostgresDialect::new()
                 .watermark_where("_loaded_at", Some(&prior))
                 .unwrap(),
-            "WHERE _loaded_at > TIMESTAMP '2026-09-15 10:00:00.250'"
+            "WHERE \"_loaded_at\" > TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             RedshiftDialect::new().watermark_where("ts", None).unwrap(),
-            "WHERE ts > TIMESTAMP '1970-01-01 00:00:00'"
+            "WHERE \"ts\" > TIMESTAMP '1970-01-01 00:00:00'"
         );
+    }
+
+    /// #3202: the quoted filter column is lower-cased, as the bare name folds.
+    #[test]
+    fn watermark_where_lower_cases_the_quoted_column() {
+        let sql = PostgresDialect::new()
+            .watermark_where("Loaded_At", None)
+            .unwrap();
+        assert_eq!(sql, "WHERE \"loaded_at\" > TIMESTAMP '1970-01-01 00:00:00'");
     }
 
     #[test]
@@ -1563,5 +1679,115 @@ mod tests {
             "{expr}"
         );
         assert!(expr.ends_with("AS BIGINT)"));
+    }
+
+    #[test]
+    fn stored_spelling_only_where_the_lower_cased_name_misses() {
+        for dialect in [
+            &PostgresDialect::new() as &dyn SqlDialect,
+            &RedshiftDialect::new(),
+        ] {
+            assert!(dialect.needs_stored_column_spelling());
+            let spell = |n: &str, stored: &[&str]| dialect.stored_column_spelling(n, stored);
+            // The lower-cased name is a column: unchanged.
+            assert_eq!(spell("ID", &["id"]), None);
+            assert_eq!(spell("id", &["id", "Id"]), None);
+            // A column stored exactly as the name is that column.
+            assert_eq!(spell("Id", &["id", "Id"]).as_deref(), Some("\"Id\""));
+            // Only the mixed-case column exists, typed in any case.
+            assert_eq!(spell("name", &["Name"]).as_deref(), Some("\"Name\""));
+            assert_eq!(spell("Name", &["Name"]).as_deref(), Some("\"Name\""));
+            // Two columns differ only in case: the exact one, else none.
+            assert_eq!(
+                spell("NAME", &["Name", "NAME"]).as_deref(),
+                Some("\"NAME\"")
+            );
+            assert_eq!(spell("name", &["Name", "NAME"]), None);
+            // No such column: left for the server to refuse.
+            assert_eq!(spell("gone", &["Name"]), None);
+        }
+    }
+
+    /// Columns that differ only in case are two columns: neither may drop out
+    /// of the MERGE (#3201).
+    #[test]
+    fn columns_that_differ_only_in_case_all_reach_the_merge() {
+        for stored in [["Name", "NAME"], ["name", "Name"]] {
+            for dialect in [
+                &PostgresDialect::new() as &dyn SqlDialect,
+                &RedshiftDialect::new(),
+            ] {
+                let names: Vec<String> = stored
+                    .iter()
+                    .map(|c| {
+                        dialect
+                            .stored_column_spelling(c, &stored)
+                            .unwrap_or_else(|| (*c).to_string())
+                    })
+                    .collect();
+                let mut cols: Vec<Arc<str>> = vec!["id".into()];
+                cols.extend(names.into_iter().map(Arc::from));
+                let merge = dialect
+                    .merge_into(
+                        "s.t",
+                        "SELECT 1",
+                        &["id".into()],
+                        &ColumnSelection::Explicit(cols),
+                    )
+                    .unwrap();
+                for column in stored {
+                    assert!(
+                        merge.contains(&format!("SET \"{}\" = ", stored[0]))
+                            && merge.contains(&format!("\"{column}\" = ")),
+                        "{column}: {merge}"
+                    );
+                }
+                let insert = format!("\"id\", \"{}\", \"{}\"", stored[0], stored[1]);
+                assert!(merge.contains(&insert), "{merge}");
+            }
+        }
+    }
+
+    /// #3276: a new column is created, and named, as the catalog spells it.
+    #[test]
+    fn add_column_keeps_the_column_case() {
+        for dialect in [
+            &PostgresDialect::new() as &dyn SqlDialect,
+            &RedshiftDialect::new(),
+        ] {
+            assert_eq!(
+                dialect.add_column_sql("s.t", "NewCol", "text"),
+                "ALTER TABLE s.t ADD COLUMN \"NewCol\" text"
+            );
+            assert_eq!(dialect.stored_column_identifier("Name"), "\"Name\"");
+        }
+    }
+
+    #[test]
+    fn a_stored_spelling_keeps_its_case_in_every_merge_clause() {
+        let keys: Vec<Arc<str>> = vec!["\"Id\"".into()];
+        let cols = ColumnSelection::Explicit(vec!["\"Id\"".into(), "\"Name\"".into()]);
+        let merge = PostgresDialect::new()
+            .merge_into("s.t", "SELECT 1", &keys, &cols)
+            .unwrap();
+        assert!(merge.contains("ON t.\"Id\" = s.\"Id\""), "{merge}");
+        assert!(merge.contains("SET \"Name\" = s.\"Name\""), "{merge}");
+        assert!(merge.contains("INSERT (\"Id\", \"Name\")"), "{merge}");
+        let upsert = PostgresDialect::with_merge_mode(MergeMode::OnConflict)
+            .merge_into("s.t", "SELECT 1", &keys, &cols)
+            .unwrap();
+        assert!(upsert.contains("ON CONFLICT (\"Id\")"), "{upsert}");
+        // `"Id"` and the `id` a bare `Id` means are two columns, so they get
+        // two index names (#3276).
+        assert_ne!(
+            merge_key_index_name("t", &keys),
+            merge_key_index_name("t", &["Id".into()])
+        );
+        // The quotes admit a name, not SQL.
+        assert!(
+            PostgresDialect::new()
+                .merge_into("s.t", "SELECT 1", &["\"a\" OR 1\"".into()], &cols)
+                .is_err()
+        );
     }
 }

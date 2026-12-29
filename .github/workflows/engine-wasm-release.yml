@@ -8,7 +8,8 @@ name: engine-wasm-release
 # build or publish therefore leaves a draft, which the public release list
 # omits, not an empty or partial public release. In rocky-data/rocky a
 # missing NPM_TOKEN fails the run; a fork without the secret gets a soft
-# no-op instead.
+# no-op instead. `build-and-publish` runs in the `release` environment, so it
+# waits for approval before it starts.
 
 on:
   push:
@@ -62,6 +63,7 @@ jobs:
     name: Build WASM and publish to npm
     needs: ensure-release
     runs-on: ubuntu-24.04
+    environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,7 +190,7 @@ jobs:
             # means a missing or rotated secret, and a green run that never
             # reached npm would hide exactly that.
             if [ "${REPO}" = "rocky-data/rocky" ]; then
-              echo "::error::NPM_TOKEN is not set. Refusing to report a successful release that never published to npm. Set the secret and re-run; the GitHub Release stays a draft until this step succeeds."
+              echo "::error::NPM_TOKEN is not set. Refusing to report a successful release that never published to npm. Set the secret in the release environment and re-run; the GitHub Release stays a draft until this step succeeds."
               exit 1
             fi
             echo "NPM_TOKEN secret not set — skipping npm publish (expected on forks)"

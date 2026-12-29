@@ -104,6 +104,14 @@ pub fn save_intent_to_config(model: &Model, intent: &str) -> Result<(), std::io:
 
     let path = toml_path.as_path();
 
+    if rocky_core::models::settings_are_inline(&model.file_path)? {
+        return Err(std::io::Error::other(format!(
+            "refusing to create {}: the model keeps its settings in `---toml` frontmatter, \
+             and a new sidecar would replace them",
+            path.display()
+        )));
+    }
+
     // Read existing config or start fresh. Refuse to clobber a sidecar
     // that exists but doesn't parse — overwriting it would delete the
     // user's in-flight edits.
@@ -139,7 +147,7 @@ pub fn save_intent_to_config(model: &Model, intent: &str) -> Result<(), std::io:
 
     let toml_str = toml::to_string_pretty(&config).map_err(std::io::Error::other)?;
 
-    std::fs::write(path, toml_str)
+    rocky_core::staged_file::replace_file(path, toml_str.as_bytes())
 }
 
 #[cfg(test)]
@@ -180,6 +188,25 @@ mod save_intent_tests {
                 target_table_declared: String::new(),
             },
         }
+    }
+
+    /// #3234: the sidecar is replaced by a rename, never truncated in place.
+    /// A second name for the old file still holds the old bytes.
+    #[test]
+    fn save_intent_replaces_the_sidecar_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("model.toml");
+        std::fs::write(&toml_path, "name = \"test_model\"\n").unwrap();
+        let old = dir.path().join("old.toml");
+        std::fs::hard_link(&toml_path, &old).unwrap();
+
+        save_intent_to_config(&make_model(dir.path().join("model.sql")), "why").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&old).unwrap(),
+            "name = \"test_model\"\n"
+        );
+        assert!(std::fs::read_to_string(&toml_path).unwrap().contains("why"));
     }
 
     #[test]
@@ -272,6 +299,18 @@ mod save_intent_tests {
 
         let content = std::fs::read_to_string(dir.path().join("flow.toml")).unwrap();
         assert!(content.contains("bare intent"), "{content}");
+    }
+
+    #[test]
+    fn save_intent_refuses_to_replace_inline_frontmatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = dir.path().join("model.sql");
+        std::fs::write(&sql, "---toml\nname = \"test_model\"\n---\nSELECT 1\n").unwrap();
+
+        let err = save_intent_to_config(&make_model(&sql), "x").unwrap_err();
+
+        assert!(err.to_string().contains("frontmatter"), "{err}");
+        assert!(!dir.path().join("model.toml").exists());
     }
 
     #[test]

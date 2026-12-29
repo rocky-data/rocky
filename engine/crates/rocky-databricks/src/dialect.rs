@@ -134,7 +134,10 @@ impl SqlDialect for DatabricksSqlDialect {
 
         let on_clause = keys
             .iter()
-            .map(|k| format!("t.{k} = s.{k}"))
+            .map(|k| {
+                let q = self.quote_identifier(k);
+                format!("t.{q} = s.{q}")
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
 
@@ -145,7 +148,8 @@ impl SqlDialect for DatabricksSqlDialect {
                     .iter()
                     .map(|c| {
                         validation::validate_identifier(c).map_err(AdapterError::new)?;
-                        Ok(format!("t.{c} = s.{c}"))
+                        let q = self.quote_identifier(c);
+                        Ok(format!("t.{q} = s.{q}"))
                     })
                     .collect::<AdapterResult<Vec<_>>>()?;
                 format!("UPDATE SET {}", sets.join(", "))
@@ -176,7 +180,7 @@ impl SqlDialect for DatabricksSqlDialect {
                     if i > 0 {
                         sql.push_str(", ");
                     }
-                    sql.push_str(col);
+                    sql.push_str(&self.quote_identifier(col));
                 }
             }
         }
@@ -200,7 +204,7 @@ impl SqlDialect for DatabricksSqlDialect {
                 ", CAST({} AS {}) AS {}",
                 mc.value(),
                 mc.data_type(),
-                mc.name()
+                self.metadata_column_ref(mc.name())
             )
             .unwrap();
         }
@@ -216,7 +220,7 @@ impl SqlDialect for DatabricksSqlDialect {
         // Databricks accepts the ANSI `TIMESTAMP '...'` literal with
         // sub-second precision. The 1970-01-01 sentinel covers the
         // no-prior-watermark case so first runs still scan everything.
-        let column = watermark_column(timestamp_col)?;
+        let column = self.bare_column_identifier(watermark_column(timestamp_col)?);
         Ok(format!(
             "WHERE {column} > {}",
             watermark_literal(last_watermark)
@@ -230,7 +234,7 @@ impl SqlDialect for DatabricksSqlDialect {
         nulls: NullTimestamps,
     ) -> AdapterResult<String> {
         Ok(hold_back_predicate(
-            watermark_column(timestamp_col)?,
+            &self.bare_column_identifier(watermark_column(timestamp_col)?),
             &watermark_literal(Some(held_max)),
             nulls,
         ))
@@ -464,12 +468,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250' OR `_loaded_at` IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -548,7 +552,7 @@ mod tests {
             )
             .unwrap();
         assert!(sql.contains("MERGE INTO cat.sch.tbl AS t"));
-        assert!(sql.contains("ON t.id = s.id"));
+        assert!(sql.contains("ON t.`id` = s.`id`"));
         assert!(sql.contains("WHEN MATCHED THEN UPDATE SET *"));
         assert!(sql.contains("WHEN NOT MATCHED THEN INSERT *"));
     }
@@ -564,8 +568,29 @@ mod tests {
                 &ColumnSelection::Explicit(vec!["status".into(), "amount".into()]),
             )
             .unwrap();
-        assert!(sql.contains("ON t.id = s.id AND t.date = s.date"));
-        assert!(sql.contains("UPDATE SET t.status = s.status, t.amount = s.amount"));
+        assert!(sql.contains("ON t.`id` = s.`id` AND t.`date` = s.`date`"));
+        assert!(sql.contains("UPDATE SET t.`status` = s.`status`, t.`amount` = s.`amount`"));
+    }
+
+    /// #3202: a reserved word stays usable as a merge or select column.
+    #[test]
+    fn merge_and_select_quote_reserved_columns() {
+        let d = dialect();
+        let sql = d
+            .merge_into(
+                "cat.sch.tbl",
+                "SELECT * FROM src",
+                &["order".into()],
+                &ColumnSelection::Explicit(vec!["select".into()]),
+            )
+            .unwrap();
+        assert!(sql.contains("ON t.`order` = s.`order`"), "{sql}");
+        assert!(sql.contains("SET t.`select` = s.`select`"), "{sql}");
+        let cols = ColumnSelection::Explicit(vec!["order".into(), "select".into()]);
+        assert_eq!(
+            d.select_clause(&cols, &[]).unwrap(),
+            "SELECT `order`, `select`"
+        );
     }
 
     #[test]
@@ -623,7 +648,7 @@ mod tests {
                 &[MetadataColumn::new("_loaded_by", "STRING", "NULL").unwrap()],
             )
             .unwrap();
-        assert_eq!(sql, "SELECT *, CAST(NULL AS STRING) AS _loaded_by");
+        assert_eq!(sql, "SELECT *, CAST(NULL AS STRING) AS `_loaded_by`");
     }
 
     #[test]
@@ -632,7 +657,7 @@ mod tests {
         let sql = d.watermark_where("_fivetran_synced", None).unwrap();
         assert_eq!(
             sql,
-            "WHERE _fivetran_synced > TIMESTAMP '1970-01-01 00:00:00'"
+            "WHERE `_fivetran_synced` > TIMESTAMP '1970-01-01 00:00:00'"
         );
     }
 
@@ -645,7 +670,7 @@ mod tests {
         // Source-side semantics: no correlated subquery against target.
         assert_eq!(
             sql,
-            "WHERE _fivetran_synced > TIMESTAMP '2026-04-17 09:30:00'"
+            "WHERE `_fivetran_synced` > TIMESTAMP '2026-04-17 09:30:00'"
         );
     }
 
@@ -660,7 +685,7 @@ mod tests {
         // the row it was read from re-passes the next run's `>` filter.
         assert_eq!(
             sql,
-            "WHERE _loaded_at > TIMESTAMP '2026-09-15 10:00:00.250'"
+            "WHERE `_loaded_at` > TIMESTAMP '2026-09-15 10:00:00.250'"
         );
     }
 
@@ -929,7 +954,7 @@ mod tests {
         );
         assert_eq!(
             stmts[1],
-            "ALTER TABLE acme.raw.orders ALTER COLUMN amount TYPE BIGINT"
+            "ALTER TABLE acme.raw.orders ALTER COLUMN `amount` TYPE BIGINT"
         );
     }
 

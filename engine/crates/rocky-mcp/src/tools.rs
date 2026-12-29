@@ -4342,6 +4342,8 @@ impl RockyMcpServer {
             )
         })?;
 
+        let col = prepared.adapter.dialect().bare_column_identifier(col);
+
         // Cast to the dialect's string type — `VARCHAR` everywhere except
         // BigQuery, where it is `STRING` (BigQuery rejects `CAST(... AS VARCHAR)`).
         let string_type = prepared.adapter.dialect().string_type_name();
@@ -4615,6 +4617,34 @@ impl RockyMcpServer {
             || self.models_dir.join(format!("{stem}.rocky")).exists()
     }
 
+    /// Refuse to write for a model whose settings are in `---toml`
+    /// frontmatter. Every draft write here goes to `<stem>.toml`, and the
+    /// loader would read that file in place of the frontmatter.
+    fn refuse_inline_settings(&self, paths: &DraftPaths) -> Result<(), Json<ToolError>> {
+        let shown = rel_display(&self.root, &paths.sql_path);
+        let inline = rocky_core::models::settings_are_inline(&paths.sql_path).map_err(|e| {
+            ToolError::internal(
+                format!("failed to read {shown}: {e}"),
+                "Ensure the model file is readable, then retry.",
+            )
+        })?;
+        if !inline {
+            return Ok(());
+        }
+        let sidecar = rel_display(&self.root, &paths.sidecar_path);
+        Err(ToolError::invalid_argument(
+            format!(
+                "model '{}' keeps its settings in `---toml` frontmatter in {shown}. Creating \
+                 {sidecar} would replace them. Nothing was written.",
+                paths.stem
+            ),
+            format!(
+                "Edit {shown} directly, and add any new tables inside its `---toml` block. Or \
+                 move the whole block into {sidecar}, delete it from the SQL file, then retry."
+            ),
+        ))
+    }
+
     /// Consult the agent-policy plane for a `propose`-class authorship of `stem`,
     /// scoped to a stable `decision_id`. Mirrors the gate `draft_model` and the
     /// `propose` tool share (`evaluate_apply_policy`) so a write into a governed
@@ -4831,6 +4861,10 @@ impl RockyMcpServer {
     ) -> ToolResult<DraftModelResult> {
         let args = params.0;
         let paths = self.resolve_draft_paths(&args.name)?;
+
+        // An inline model would get a sidecar that replaces its frontmatter,
+        // and its SQL file would lose that block to the new body.
+        self.refuse_inline_settings(&paths)?;
 
         // A cold project may not have a models/ directory yet.
         std::fs::create_dir_all(&self.models_dir).map_err(|e| {
@@ -5324,6 +5358,8 @@ impl RockyMcpServer {
             return Err(ToolError::model_not_found(&paths.stem));
         }
 
+        self.refuse_inline_settings(&paths)?;
+
         // Snapshot the sidecar so a DENY (or a failure/panic before the
         // verdict) restores the model's PRIOR sidecar (the name/intent
         // draft_model wrote), never deletes it — the check is what rolls back,
@@ -5515,6 +5551,8 @@ impl RockyMcpServer {
         if !self.model_source_exists(&paths.stem) {
             return Err(ToolError::model_not_found(&paths.stem));
         }
+
+        self.refuse_inline_settings(&paths)?;
 
         // Snapshot the sidecar so a DENY (or a write/compile failure, or a
         // panic before the verdict) restores the model's PRIOR sidecar bytes.
@@ -7708,6 +7746,9 @@ struct DraftPaths {
 /// — instead of receiving the prior bytes at its target.
 fn restore_or_remove(path: &Path, prior: Option<&[u8]>) -> std::io::Result<()> {
     match prior {
+        // A write that failed left the file as it was (#3234). Writing the
+        // same bytes again would need disk space the failure may not have.
+        Some(bytes) if read_no_follow_bytes(path).is_ok_and(|now| now == bytes) => Ok(()),
         Some(bytes) => write_no_follow(path, bytes),
         None => match std::fs::remove_file(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -9185,6 +9226,23 @@ database = ":memory:"
 
     /// A plain (non-panic) drop without `defuse` — the shape every `?` /
     /// early-`return Err` path takes — restores exactly like the panic path.
+    /// #3234: a draft write that failed left the file as it was, so restoring
+    /// it writes nothing. A full disk must not turn that into a failed
+    /// rollback. A read-only file stands in for the full disk.
+    #[cfg(unix)]
+    #[test]
+    fn draft_rollback_writes_nothing_when_the_file_still_holds_its_prior() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("m.toml");
+        std::fs::write(&sidecar, "name = \"m\"").unwrap();
+        let guard = DraftRollback::snapshot([&sidecar]).expect("snapshot");
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        assert!(guard.rollback().is_empty());
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "name = \"m\"");
+    }
+
     #[test]
     fn draft_rollback_restores_on_err_return_drop() {
         let dir = tempfile::tempdir().unwrap();
@@ -9444,7 +9502,7 @@ database = ":memory:"
         assert_eq!(
             std::fs::read_to_string(&sidecar).unwrap(),
             "marker = \"OUTSIDE-SECRET\"\n",
-            "and so is the in-project name — the refusal came before the truncate"
+            "and so is the in-project name — the refusal came before the write"
         );
     }
 

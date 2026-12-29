@@ -6,6 +6,11 @@
  */
 
 /**
+ * How a [`StoredBytes`] figure was measured.
+ */
+export type StoredBytesBasis = "data_files" | "allocated_blocks";
+
+/**
  * JSON output for `rocky history --model <name>`.
  */
 export interface ModelHistoryOutput {
@@ -26,13 +31,33 @@ export interface ModelHistoryOutput {
 export interface ModelExecutionRecord {
   duration_ms: number;
   /**
+   * When the execution finished. Always set by this version; optional for the same reason as `run_id`.
+   */
+  finished_at?: string | null;
+  /**
    * The recipe-identity triple recorded for this execution, when present. See [`RecipeIdentityView`].
    */
   recipe_identity?: RecipeIdentityView | null;
   rows_affected?: number | null;
+  /**
+   * The run that recorded this execution. Always set by this version; optional so a client can still read the output of an older binary.
+   */
+  run_id?: string | null;
   sql_hash: string;
   started_at: string;
   status: string;
+  /**
+   * The bytes the table stored right after this execution wrote it. Read `stored_bytes_basis` to tell an exact figure from an estimate. Absent when unknown, never `0` in its place.
+   */
+  stored_bytes?: number | null;
+  /**
+   * How `stored_bytes` was measured: `data_files` (exact) or `allocated_blocks` (an estimate that overstates a small table). Present exactly when `stored_bytes` is.
+   */
+  stored_bytes_basis?: StoredBytesBasis | null;
+  /**
+   * The table this execution wrote, as `catalog.schema.table` (no catalog where the warehouse has none). Absent when it was not recorded: a failed execution, a replicated table, a snapshot pipeline, or a run recorded by an older version.
+   */
+  target?: string | null;
   [k: string]: unknown;
 }
 /**

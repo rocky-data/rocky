@@ -35,6 +35,35 @@ fn proposed_source_format(file_path: &std::path::Path) -> &'static str {
     }
 }
 
+/// The refusal for a command asked, by name, to write the files of a model
+/// that has none of its own ([`rocky_core::models::Model::has_own_file`]).
+/// `None` when the model has its own file.
+fn no_own_file_refusal(model: &rocky_core::models::Model, flag: &str) -> Option<String> {
+    if model.has_own_file() {
+        return None;
+    }
+    let name = &model.config.name;
+    let use_instead = model
+        .config
+        .governance
+        .version
+        .as_ref()
+        .filter(|v| v.is_latest_alias())
+        .map(|v| {
+            format!(
+                " '{name}' is the view over the latest version of a versioned model. Run the \
+                 command for '{}' instead.",
+                rocky_core::model_governance::versioned_name(&v.model, v.latest_version)
+            )
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "`{flag}` cannot write '{name}': it has no `.sql` or `.rocky` file of its own ({} \
+         declares it).{use_instead}",
+        model.file_path.display()
+    ))
+}
+
 /// Read the AI settings from environment + project config. The client is
 /// built later by [`AiSetup::client`], once the caller knows which data its
 /// requests carry (V062).
@@ -411,6 +440,14 @@ async fn run_ai_sync_with(
     let config_path = setup.config_path.as_path();
     let result = compile_project(config_path, state_path, models_dir, cache_ttl_override)?;
 
+    // Refuse before any token is spent and before the baseline is written.
+    if apply
+        && let Some(model) = model_filter.and_then(|name| result.project.model(name))
+        && let Some(reason) = no_own_file_refusal(model, "--apply")
+    {
+        anyhow::bail!(reason);
+    }
+
     let models_with_intent: Vec<&rocky_core::models::Model> = result
         .project
         .models
@@ -422,7 +459,9 @@ async fn run_ai_sync_with(
             if let Some(filter) = model_filter {
                 return m.config.name == filter;
             }
-            m.config.intent.is_some()
+            // The view over a versioned model's latest version copies its
+            // intent, but has no file to update (#3231).
+            m.has_own_file() && m.config.intent.is_some()
         })
         .collect();
 
@@ -616,7 +655,25 @@ fn apply_ai_sync_proposals(
                     diagnostics
                 );
             }
-            std::fs::write(&model.file_path, &proposal.proposed_source)?;
+            // The proposal is built from the SQL body alone, so it goes
+            // back under the frontmatter that holds the model's settings
+            // (#3270).
+            let source = if rocky_core::models::settings_are_inline(&model.file_path)? {
+                let original = std::fs::read_to_string(&model.file_path)?;
+                rocky_core::models::replace_inline_body(&original, &proposal.proposed_source)
+                    .with_context(|| {
+                        format!(
+                            "refusing to apply proposal for model '{}': cannot read the \
+                             frontmatter of {}",
+                            proposal.model,
+                            model.file_path.display()
+                        )
+                    })?
+            } else {
+                proposal.proposed_source.clone()
+            };
+            rocky_core::staged_file::replace_file(&model.file_path, source.as_bytes())
+                .with_context(|| format!("failed to write {}", model.file_path.display()))?;
             if print {
                 println!("Updated: {}", model.file_path.display());
             }
@@ -784,7 +841,42 @@ pub async fn run_ai_explain(
     cache_ttl_override: Option<u64>,
 ) -> Result<()> {
     let setup = ai_setup(config_path)?;
+    run_ai_explain_with(
+        &setup,
+        state_path,
+        models_dir,
+        model_name,
+        all,
+        save,
+        output_json,
+        cache_ttl_override,
+    )
+    .await
+}
+
+/// [`run_ai_explain`] with the AI settings already read, so a test can supply
+/// them without `ANTHROPIC_API_KEY`.
+#[allow(clippy::too_many_arguments)]
+async fn run_ai_explain_with(
+    setup: &AiSetup,
+    state_path: &Path,
+    models_dir: &str,
+    model_name: Option<&str>,
+    all: bool,
+    save: bool,
+    output_json: bool,
+    cache_ttl_override: Option<u64>,
+) -> Result<()> {
+    let config_path = setup.config_path.as_path();
     let result = compile_project(config_path, state_path, models_dir, cache_ttl_override)?;
+
+    // Refuse before any token is spent.
+    if save
+        && let Some(model) = model_name.and_then(|name| result.project.model(name))
+        && let Some(reason) = no_own_file_refusal(model, "--save")
+    {
+        anyhow::bail!(reason);
+    }
 
     let models_to_explain: Vec<&rocky_core::models::Model> = result
         .project
@@ -795,7 +887,9 @@ pub async fn run_ai_explain(
                 return m.config.name == name;
             }
             if all {
-                return m.config.intent.is_none();
+                // The view over a versioned model's latest version has no
+                // sidecar to save to (#3231).
+                return m.has_own_file() && m.config.intent.is_none();
             }
             false
         })
@@ -819,7 +913,18 @@ pub async fn run_ai_explain(
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        if save {
+        // A new sidecar would replace the model's `---toml` frontmatter.
+        let saved = save && !rocky_core::models::settings_are_inline(&model.file_path)?;
+        if save && !saved {
+            eprintln!(
+                "warning: the intent for {} was not saved: {} keeps its settings in `---toml` \
+                 frontmatter. Add `intent` to that block by hand",
+                model.config.name,
+                model.file_path.display()
+            );
+        }
+
+        if saved {
             rocky_ai::explain::save_intent_to_config(model, &intent)?;
             if !output_json {
                 println!("Saved intent for {}: {}", model.config.name, intent);
@@ -831,7 +936,7 @@ pub async fn run_ai_explain(
         explanations.push(AiExplanation {
             model: model.config.name.clone(),
             intent,
-            saved: save,
+            saved,
         });
     }
 
@@ -1245,6 +1350,163 @@ mod tests {
         assert_eq!(source, "SELECT id FROM stg");
     }
 
+    /// A versioned model `orders` (`orders_v1`) and the declaration that
+    /// makes Rocky add the `orders` view, whose `file_path` is that
+    /// declaration. `intent` goes in the version's sidecar, which the view
+    /// copies.
+    fn versioned_project(dir: &Path, intent: Option<&str>) -> (PathBuf, String) {
+        let models = ai_sync_project(dir, "SELECT 1 AS id, 'a' AS name");
+        std::fs::remove_file(models.join("report.sql")).unwrap();
+        std::fs::remove_file(models.join("report.toml")).unwrap();
+        std::fs::write(models.join("orders_v1.sql"), "SELECT id FROM stg").unwrap();
+        let intent = intent.map_or(String::new(), |i| format!("intent = \"{i}\"\n"));
+        std::fs::write(
+            models.join("orders_v1.toml"),
+            format!("{intent}[target]\ncatalog = \"c\"\nschema = \"s\"\n"),
+        )
+        .unwrap();
+        let declaration = "[[versions]]\nv = 1\n".to_string();
+        std::fs::write(models.join("orders.toml"), &declaration).unwrap();
+        (models, declaration)
+    }
+
+    /// A mocked LLM that must answer exactly `calls` times.
+    async fn llm_mock(text: &str, calls: u64) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "model": "test-model",
+                    "usage": {"input_tokens": 3, "output_tokens": 5},
+                })),
+            )
+            .expect(calls)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// #3231: `ai-explain --all --save` explains the version and leaves the
+    /// view out, so the version declaration keeps its bytes.
+    #[tokio::test]
+    async fn ai_explain_all_leaves_the_version_view_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (models, declaration) = versioned_project(tmp.path(), None);
+        // `orders_v1` and `stg`, not the view.
+        let server = llm_mock("one row per id", 2).await;
+        let setup = residency_setup(tmp.path(), "us", "", server.uri());
+        run_ai_explain_with(
+            &setup,
+            &tmp.path().join("state.redb"),
+            models.to_str().unwrap(),
+            None,
+            true,
+            true,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+        assert_eq!(
+            std::fs::read_to_string(models.join("orders.toml")).unwrap(),
+            declaration
+        );
+        ai_sync_compile(tmp.path());
+    }
+
+    /// #3231: asked for the view by name, `--save` refuses before any request
+    /// and names the version.
+    #[tokio::test]
+    async fn ai_explain_save_refuses_the_version_view_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (models, declaration) = versioned_project(tmp.path(), None);
+        let server = llm_mock("one row per id", 0).await;
+        let setup = residency_setup(tmp.path(), "us", "", server.uri());
+        let err = run_ai_explain_with(
+            &setup,
+            &tmp.path().join("state.redb"),
+            models.to_str().unwrap(),
+            Some("orders"),
+            false,
+            true,
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("'orders_v1'"), "{err:#}");
+        server.verify().await;
+        assert_eq!(
+            std::fs::read_to_string(models.join("orders.toml")).unwrap(),
+            declaration
+        );
+    }
+
+    /// #3231: `ai-sync --apply` updates the version and leaves the view out,
+    /// although the view copies the version's intent.
+    #[tokio::test]
+    async fn ai_sync_apply_leaves_the_version_view_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (models, declaration) = versioned_project(tmp.path(), Some("one row per id"));
+        let server = llm_mock("```sql\nSELECT id, name FROM stg\n```", 1).await;
+        let setup = residency_setup(tmp.path(), "us", "", server.uri());
+        run_ai_sync_with(
+            &setup,
+            &tmp.path().join("state.redb"),
+            models.to_str().unwrap(),
+            true,
+            None,
+            true,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+        assert_eq!(
+            std::fs::read_to_string(models.join("orders.toml")).unwrap(),
+            declaration
+        );
+        assert_eq!(
+            std::fs::read_to_string(models.join("orders_v1.sql"))
+                .unwrap()
+                .trim(),
+            "SELECT id, name FROM stg"
+        );
+    }
+
+    /// #3231: asked for the view by name, `--apply` refuses before any
+    /// request and writes no baseline.
+    #[tokio::test]
+    async fn ai_sync_apply_refuses_the_version_view_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (models, declaration) = versioned_project(tmp.path(), Some("one row per id"));
+        let server = llm_mock("unused", 0).await;
+        let setup = residency_setup(tmp.path(), "us", "", server.uri());
+        let state_path = tmp.path().join("state.redb");
+        let err = run_ai_sync_with(
+            &setup,
+            &state_path,
+            models.to_str().unwrap(),
+            true,
+            Some("orders"),
+            false,
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("'orders_v1'"), "{err:#}");
+        server.verify().await;
+        assert!(!ai_sync_snapshot_path(&state_path).exists());
+        assert_eq!(
+            std::fs::read_to_string(models.join("orders.toml")).unwrap(),
+            declaration
+        );
+    }
+
     /// The helper both modes share reports each written model, writes its
     /// file and advances its baseline past the first-run one.
     #[test]
@@ -1286,6 +1548,83 @@ mod tests {
             saved.models["report"].contains_key("stg"),
             "{:?}",
             saved.models
+        );
+    }
+
+    /// #3270: the proposal holds only the SQL body, so the write must keep
+    /// the frontmatter of an inline model.
+    #[test]
+    fn apply_ai_sync_proposals_keeps_inline_frontmatter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = ai_sync_project(tmp.path(), "SELECT 1 AS id, 'a' AS name");
+        let frontmatter = "---toml\nname = \"report\"\nintent = \"one row per id\"\n\
+                           depends_on = [\"stg\"]\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                           [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"report\"\n---\n\n";
+        std::fs::remove_file(models.join("report.toml")).unwrap();
+        std::fs::write(
+            models.join("report.sql"),
+            format!("{frontmatter}SELECT id FROM stg\n"),
+        )
+        .unwrap();
+        let result = ai_sync_compile(tmp.path());
+        let proposal = rocky_ai::sync::SyncProposal {
+            model: "report".into(),
+            intent: "one row per id".into(),
+            current_source: "SELECT id FROM stg".into(),
+            proposed_source: "SELECT id, name FROM stg".into(),
+            upstream_changes: vec![],
+            diff: String::new(),
+        };
+
+        let applied = apply_ai_sync_proposals(
+            &[proposal],
+            &result,
+            &[],
+            &mut AiSyncSnapshot::default(),
+            &ai_sync_snapshot_path(&tmp.path().join("state.redb")),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(applied, vec!["report".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(models.join("report.sql")).unwrap(),
+            format!("{frontmatter}SELECT id, name FROM stg\n")
+        );
+    }
+
+    /// #3234: the model is replaced by a rename, never truncated in place. A
+    /// second name for the old file still holds the old bytes.
+    #[test]
+    fn apply_ai_sync_proposals_replaces_the_model_file_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = ai_sync_project(tmp.path(), "SELECT 1 AS id, 'a' AS name");
+        let old = tmp.path().join("old.sql");
+        std::fs::hard_link(models.join("report.sql"), &old).unwrap();
+        let result = ai_sync_compile(tmp.path());
+        let proposal = rocky_ai::sync::SyncProposal {
+            model: "report".into(),
+            intent: "one row per id".into(),
+            current_source: "SELECT id FROM stg".into(),
+            proposed_source: "SELECT id, name FROM stg".into(),
+            upstream_changes: vec![],
+            diff: String::new(),
+        };
+
+        apply_ai_sync_proposals(
+            &[proposal],
+            &result,
+            &[],
+            &mut AiSyncSnapshot::default(),
+            &ai_sync_snapshot_path(&tmp.path().join("state.redb")),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "SELECT id FROM stg");
+        assert_eq!(
+            std::fs::read_to_string(models.join("report.sql")).unwrap(),
+            "SELECT id, name FROM stg"
         );
     }
 

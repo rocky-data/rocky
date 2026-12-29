@@ -288,13 +288,13 @@ impl SqlDialect for SqlServerDialect {
         self.insert_statement(target, select_sql)
     }
 
+    fn metadata_column_ref(&self, name: &str) -> String {
+        quote_ident(name)
+    }
+
     fn insert_into_columns(&self, target: &str, columns: &[String], select_sql: &str) -> String {
         let h = hoist(select_sql);
-        let list = columns
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let list = columns.join(", ");
         format!(
             "{}INSERT INTO {target} ({list})\nSELECT {list} FROM (\n{}\n) AS _rocky_incoming",
             h.prefix(),
@@ -970,7 +970,7 @@ mod tests {
         assert_eq!(
             d().insert_into_columns(
                 "[m].[t]",
-                &["b".to_string(), "a".to_string()],
+                &["[b]".to_string(), "[a]".to_string()],
                 "SELECT a, b FROM s"
             ),
             "INSERT INTO [m].[t] ([b], [a])\nSELECT [b], [a] FROM (\nSELECT a, b FROM s\n) AS _rocky_incoming"
@@ -1151,16 +1151,16 @@ mod tests {
             .join("\n");
         assert!(
             sql.contains(
-                "DELETE FROM [an].[marts].[daily] WHERE order_date >= \
-                 CAST('2026-04-07T00:00:00' AS DATETIME2(7)) AND order_date < \
+                "DELETE FROM [an].[marts].[daily] WHERE [order_date] >= \
+                 CAST('2026-04-07T00:00:00' AS DATETIME2(7)) AND [order_date] < \
                  CAST('2026-04-08T00:00:00' AS DATETIME2(7))"
             ),
             "{sql}"
         );
         assert!(
             sql.contains(
-                "WHERE order_date >= CAST('2026-04-07T00:00:00' AS DATETIME2(7)) \
-                 AND order_date < CAST('2026-04-08T00:00:00' AS DATETIME2(7))"
+                "WHERE [order_date] >= CAST('2026-04-07T00:00:00' AS DATETIME2(7)) \
+                 AND [order_date] < CAST('2026-04-08T00:00:00' AS DATETIME2(7))"
             ),
             "{sql}"
         );
@@ -1403,7 +1403,7 @@ mod tests {
         assert_eq!(Default_.true_predicate(), "TRUE");
         assert_eq!(
             Default_.add_column_sql("t", "c", "INT"),
-            "ALTER TABLE t ADD COLUMN c INT"
+            "ALTER TABLE t ADD COLUMN \"c\" INT"
         );
         assert_eq!(
             Default_.subtract_interval_expr("MAX(ts)", 2, "HOUR"),

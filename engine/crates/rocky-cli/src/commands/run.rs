@@ -2169,17 +2169,7 @@ fn deferred_externalized_edges_for(
             _ => None,
         })
         .collect();
-    let producers = super::containment::ProducerIndex::build(
-        compile_result.project.models.iter().map(|model| {
-            (
-                model.config.name.as_str(),
-                model.config.target.catalog.as_str(),
-                model.config.target.schema.as_str(),
-                model.config.target.table.as_str(),
-            )
-        }),
-        reading,
-    );
+    let producers = super::containment::ProducerIndex::of_project(&compile_result.project, reading);
     let mut externalized = BTreeSet::new();
     for dependency in node
         .depends_on
@@ -2197,7 +2187,7 @@ fn deferred_externalized_edges_for(
             .iter()
             .filter(|relation| !is_rewritten(relation))
             .any(|relation| {
-                let resolution = producers.resolve(&relation.to_string());
+                let resolution = producers.resolve(selected, &relation.to_string());
                 resolution.is_ambiguous()
                     || resolution
                         .candidates()
@@ -2277,6 +2267,80 @@ fn drop_reads_of_models_that_do_not_run(dag_nodes: &mut [DagNode], not_run: &BTr
             node.depends_on.clear();
         }
     }
+}
+
+/// Register every model of `project` with its containment upstreams, for a run
+/// with `[resilience] contain_failures`. No model is poisoned yet.
+///
+/// `externalized_defer_edges` are the edges `--defer` reads from another place.
+fn containment_ledger(
+    project: &rocky_compiler::project::Project,
+    reading: &super::containment::TwoPartReading,
+    compile_failed_models: &BTreeSet<String>,
+    externalized_defer_edges: &BTreeMap<String, BTreeSet<String>>,
+) -> super::containment::ContainmentLedger {
+    let mut containment = super::containment::ContainmentLedger::new();
+    let producers = super::containment::ProducerIndex::of_project(project, reading);
+    let dep_by_model: std::collections::HashMap<&str, &[String]> = project
+        .dag_nodes
+        .iter()
+        .map(|n| (n.name.as_str(), n.depends_on.as_slice()))
+        .collect();
+    for model in &project.models {
+        let name = model.config.name.as_str();
+        // #1630: a compile-failed model does not run, so its own reads
+        // order nothing, as in `augment_physical_read_edges`. Kept, they
+        // can close a cycle that drops a TRUE read of its target from the
+        // ordering. It stays a producer, so its readers are withheld.
+        if compile_failed_models.contains(name) {
+            containment.add_model(name, &[], &[], true, &producers);
+            continue;
+        }
+        let declared_ref_deps = dep_by_model.get(name).copied().unwrap_or(&[]);
+        let externalized = externalized_defer_edges.get(name);
+        let filtered_ref_deps: Vec<String>;
+        let ref_deps = if let Some(externalized) = externalized {
+            filtered_ref_deps = declared_ref_deps
+                .iter()
+                .filter(|dependency| !externalized.contains(*dependency))
+                .cloned()
+                .collect();
+            filtered_ref_deps.as_slice()
+        } else {
+            declared_ref_deps
+        };
+        // Enumerate physical reads only when the whole read set can be
+        // listed, CTE bodies, sub-queries and set-operation branches
+        // included (#2737); otherwise the model fails closed
+        // (`reads_complete = false`), so it is withheld once a failure has
+        // occurred.
+        let (reads, unsure_reads, reads_complete): (Vec<String>, Vec<String>, bool) =
+            match rocky_sql::lineage_complete::containment_read_set(
+                &model.sql,
+                project.target_dialects.parse_dialect(&model.config.name),
+            ) {
+                Some(reads) => {
+                    let in_run = |read: &String| {
+                        !externalized.is_some_and(|externalized| {
+                            let resolution = producers.resolve(name, read);
+                            let models = resolution.candidates();
+                            !resolution.is_ambiguous()
+                                && !models.is_empty()
+                                && models.into_iter().all(|m| externalized.contains(m))
+                        })
+                    };
+                    (
+                        reads.tables.into_iter().filter(&in_run).collect(),
+                        reads.unsure.into_iter().filter(&in_run).collect(),
+                        true,
+                    )
+                }
+                None => (Vec::new(), Vec::new(), false),
+            };
+        containment.add_model(name, ref_deps, &reads, reads_complete, &producers);
+        containment.add_unsure_reads(name, &unsure_reads, &producers);
+    }
+    containment
 }
 
 fn compile_error_descendant_blocks(
@@ -12858,7 +12922,13 @@ fn augment_physical_read_edges(
                         .parse_dialect(&m.config.name),
                 )
                 .with_effective_catalog(default_catalog)
-                .with_two_part_reads_catalog_table(catalog_table_reads);
+                .with_two_part_reads_catalog_table(catalog_table_reads)
+                .with_exact_names(
+                    compile_result
+                        .project
+                        .target_dialects
+                        .matches_names_exactly(&m.config.name),
+                );
             if not_run.contains(&m.config.name) {
                 // A query that reads no table: a producer, never a reader.
                 input.sql = "SELECT 1";
@@ -14400,6 +14470,24 @@ fn adopt_unchecked_contract_type_errors(
     executing.has_errors = true;
 }
 
+/// The tables `model`'s SQL reads, named as the warehouse is asked for them.
+///
+/// Lower-cased, except where the model's warehouse matches names by exact
+/// spelling (ClickHouse): there `Main.Orders` and `main.orders` are two
+/// tables, so each name keeps the spelling of the SQL (#3273).
+pub(crate) fn source_reads(
+    sql: &str,
+    dialects: &rocky_compiler::operand_check::TargetDialects,
+    model: &str,
+) -> Result<Vec<String>, String> {
+    let parse = dialects.parse_dialect(model);
+    if dialects.matches_names_exactly(model) {
+        rocky_sql::lineage::table_reads_spelled(sql, parse).map(|reads| reads.tables)
+    } else {
+        rocky_sql::lineage::referenced_tables_with(sql, parse)
+    }
+}
+
 /// Describe the external sources behind each contract type the compile could
 /// not check, and behind each `nullable = false` contract it refused.
 ///
@@ -14446,9 +14534,10 @@ pub(crate) async fn describe_sources_for_unchecked_contract_types(
         };
         // A model whose SQL does not parse here contributes no sources; its
         // contract types stay unchecked, as before.
-        let Ok(tables) = rocky_sql::lineage::referenced_tables_with(
+        let Ok(tables) = source_reads(
             &project_model.sql,
-            compile_result.project.target_dialects.parse_dialect(model),
+            &compile_result.project.target_dialects,
+            model,
         ) else {
             continue;
         };
@@ -15611,80 +15700,12 @@ async fn execute_models_phase(
         .cloned()
         .collect();
     if resilience.contain_failures {
-        let producers = super::containment::ProducerIndex::build(
-            compile_result.project.models.iter().map(|m| {
-                (
-                    m.config.name.as_str(),
-                    m.config.target.catalog.as_str(),
-                    m.config.target.schema.as_str(),
-                    m.config.target.table.as_str(),
-                )
-            }),
+        containment = containment_ledger(
+            &compile_result.project,
             &super::containment::TwoPartReading::of(warehouse),
+            &compile_failed_models,
+            &externalized_defer_edges,
         );
-        let dep_by_model: std::collections::HashMap<&str, &[String]> = compile_result
-            .project
-            .dag_nodes
-            .iter()
-            .map(|n| (n.name.as_str(), n.depends_on.as_slice()))
-            .collect();
-        for model in &compile_result.project.models {
-            let name = model.config.name.as_str();
-            // #1630: a compile-failed model does not run, so its own reads
-            // order nothing, as in `augment_physical_read_edges`. Kept, they
-            // can close a cycle that drops a TRUE read of its target from the
-            // ordering. It stays a producer, so its readers are withheld.
-            if compile_failed_models.contains(name) {
-                containment.add_model(name, &[], &[], true, &producers);
-                continue;
-            }
-            let declared_ref_deps = dep_by_model.get(name).copied().unwrap_or(&[]);
-            let externalized = externalized_defer_edges.get(name);
-            let filtered_ref_deps: Vec<String>;
-            let ref_deps = if let Some(externalized) = externalized {
-                filtered_ref_deps = declared_ref_deps
-                    .iter()
-                    .filter(|dependency| !externalized.contains(*dependency))
-                    .cloned()
-                    .collect();
-                filtered_ref_deps.as_slice()
-            } else {
-                declared_ref_deps
-            };
-            // Enumerate physical reads only when the whole read set can be
-            // listed, CTE bodies, sub-queries and set-operation branches
-            // included (#2737); otherwise the model fails closed
-            // (`reads_complete = false`), so it is withheld once a failure has
-            // occurred.
-            let (reads, unsure_reads, reads_complete): (Vec<String>, Vec<String>, bool) =
-                match rocky_sql::lineage_complete::containment_read_set(
-                    &model.sql,
-                    compile_result
-                        .project
-                        .target_dialects
-                        .parse_dialect(&model.config.name),
-                ) {
-                    Some(reads) => {
-                        let in_run = |read: &String| {
-                            !externalized.is_some_and(|externalized| {
-                                let resolution = producers.resolve(read);
-                                let models = resolution.candidates();
-                                !resolution.is_ambiguous()
-                                    && !models.is_empty()
-                                    && models.into_iter().all(|m| externalized.contains(m))
-                            })
-                        };
-                        (
-                            reads.tables.into_iter().filter(&in_run).collect(),
-                            reads.unsure.into_iter().filter(&in_run).collect(),
-                            true,
-                        )
-                    }
-                    None => (Vec::new(), Vec::new(), false),
-                };
-            containment.add_model(name, ref_deps, &reads, reads_complete, &producers);
-            containment.add_unsure_reads(name, &unsure_reads, &producers);
-        }
         // A compile-blocked model is excluded from the layer loop before
         // `evaluate` runs, so it is never poisoned there. Seed it here, so a
         // model that reads its target by name is withheld, as fail-fast does.
@@ -17998,11 +18019,12 @@ enum ColumnSkipOutcome {
 /// The newest recorded execution of `model_name`, paired with its owning
 /// run id.
 ///
-/// Same source data and ordering as [`StateStore::get_model_history`] —
+/// Same source data and ordering as
+/// [`StateStore::get_rocky_model_history_matching`] —
 /// re-derived here so the run id survives, because the column-skip liveness
 /// gate needs `(run_id, model)` to resolve the prior build's artifact rows.
 ///
-/// "Same as `get_model_history`" is load-bearing and was briefly false. Both
+/// "Same as the history read" is load-bearing and was briefly false. Both
 /// used to read a fixed 100-run window and filter it afterwards; when that
 /// method started filtering *inside* the scan (#1332), this did not, so a
 /// model last executed 101 runs ago became visible to history and metrics
@@ -18024,14 +18046,14 @@ fn latest_execution_with_run_id(
                 && run
                     .models_executed
                     .iter()
-                    .any(|m| m.model_name == model_name)
+                    .any(|m| m.rocky_model_name() == model_name)
         })
         .ok()?;
     runs.into_iter().find_map(|run| {
         let exec = run
             .models_executed
             .into_iter()
-            .find(|m| m.model_name == model_name)?;
+            .find(|m| m.rocky_model_name() == model_name)?;
         Some((run.run_id, exec))
     })
 }
@@ -18845,6 +18867,18 @@ async fn execute_one_plain_model(
             .await
             .with_context(|| format!("model '{model_name}' failed"))?;
     let sql_ir = merge_ir.as_ref().map_or(&model_ir, |columns| &columns.ir);
+    // PostgreSQL and Redshift reach a column stored in mixed case only by its
+    // stored spelling (#3201).
+    let spelled_ir;
+    let sql_ir = if super::run_incremental::needs_stored_spelling(sql_ir, dialect) {
+        spelled_ir =
+            super::run_incremental::spell_for_target(sql_ir, warehouse, dialect, &target_ref)
+                .await
+                .with_context(|| format!("model '{model_name}' failed"))?;
+        &spelled_ir
+    } else {
+        sql_ir
+    };
     let mut exec_stmts = rocky_core::sql_gen::generate_transformation_sql_with_warehouse(
         sql_ir,
         dialect,
@@ -19441,7 +19475,24 @@ async fn execute_one_plain_model(
         timestamp_column, ..
     } = &declared_ir.materialization
     {
-        match super::run_incremental::query_max(warehouse, &target_ref, timestamp_column).await {
+        let max_column = super::run_incremental::watermark_identifier(
+            warehouse,
+            &rocky_ir::TableRef {
+                catalog: model_ir.target.catalog.clone(),
+                schema: model_ir.target.schema.clone(),
+                table: model_ir.target.table.clone(),
+            },
+            timestamp_column,
+        )
+        .await;
+        match super::run_incremental::query_max(
+            warehouse,
+            &target_ref,
+            timestamp_column,
+            &max_column,
+        )
+        .await
+        {
             Ok(after) => {
                 watermark = after.as_deref().and_then(parse_timestamp_cell);
                 let after = after.as_deref().unwrap_or("NULL (empty target)");
@@ -19450,6 +19501,7 @@ async fn execute_one_plain_model(
                         model_name,
                         &model_ir,
                         warehouse.dialect(),
+                        &run.watermark,
                         run.prior_watermark.as_deref(),
                         after,
                     ),
@@ -19580,6 +19632,7 @@ fn incremental_load_note(
     model_name: &str,
     model_ir: &rocky_ir::ModelIr,
     dialect: &dyn rocky_core::traits::SqlDialect,
+    spelling: &rocky_core::incremental_filter::WatermarkSpelling,
     prior_watermark: Option<&str>,
     after: &str,
 ) -> String {
@@ -19590,7 +19643,7 @@ fn incremental_load_note(
         } => timestamp_column.as_str(),
         _ => "",
     };
-    match rocky_core::incremental_filter::predicate_summary(model_ir, dialect) {
+    match rocky_core::incremental_filter::predicate_summary(model_ir, dialect, spelling) {
         Ok(p) => format!(
             "Incremental load of model '{model_name}': rows with {} > {} over the target, \
              where MAX({timestamp_column}) was {before} before this run; \
@@ -22280,7 +22333,30 @@ async fn process_table(
             }
             MaterializationStrategy::Merge { .. } => {
                 strategy_name = "merge";
-                sql_gen::generate_merge_sql(&model_ir, dialect)?
+                // PostgreSQL and Redshift reach a column stored in mixed case
+                // only by its stored spelling (#3201). A copy for the SQL: the
+                // recorded recipe must not change with the target's columns.
+                if super::run_incremental::needs_stored_spelling(&model_ir, dialect) {
+                    // With the columns the drift step added (#3276).
+                    let stored: Vec<String> = target_cols
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .chain(drift_added_columns.iter().cloned())
+                        .collect();
+                    let sql_ir = super::run_incremental::spell_replication_merge(
+                        &model_ir,
+                        &stored,
+                        dialect,
+                        &dialect.format_table_ref(
+                            &target_table.catalog,
+                            &target_table.schema,
+                            &target_table.table,
+                        )?,
+                    )?;
+                    sql_gen::generate_merge_sql(&sql_ir, dialect)?
+                } else {
+                    sql_gen::generate_merge_sql(&model_ir, dialect)?
+                }
             }
             MaterializationStrategy::View => {
                 // Views on a replication table create a thin DDL pointing
@@ -23951,17 +24027,20 @@ mod tests {
             None,
         );
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
+        let spelling = rocky_core::incremental_filter::WatermarkSpelling::default();
         let note = super::incremental_load_note(
             "fct",
             &model_ir,
             &dialect,
+            &spelling,
             Some("2026-01-05 00:00:00"),
             "2026-01-06 00:00:00",
         );
         let summary =
-            rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect).unwrap();
+            rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect, &spelling)
+                .unwrap();
         assert!(
-            note.contains(&format!("rows with o.loaded_at > {}", summary.bound)),
+            note.contains(&format!("rows with o.\"loaded_at\" > {}", summary.bound)),
             "{note}"
         );
         assert!(
@@ -23969,7 +24048,7 @@ mod tests {
             "lookback in the bound: {}",
             summary.bound
         );
-        assert!(!note.contains("rows with updated_at > 2026"), "{note}");
+        assert!(!note.contains("rows with \"updated_at\" > 2026"), "{note}");
         assert!(note.contains("2026-01-05 00:00:00"), "{note}");
         // The note's comparison is the one the SQL applies.
         let sql = rocky_core::incremental_filter::incremental_select(
@@ -23980,7 +24059,7 @@ mod tests {
         .unwrap();
         assert!(
             sql.contains(&format!(
-                "o.loaded_at > (SELECT {} FROM main.fct)",
+                "o.\"loaded_at\" > (SELECT {} FROM main.fct)",
                 summary.bound
             )),
             "{sql}"
@@ -33556,6 +33635,300 @@ timestamp_column = "ts"
         .await
     }
 
+    /// A PostgreSQL-like warehouse. Its source tables and queries have the
+    /// `outputs` columns, its target tables the `stored` ones. It keeps the
+    /// statements it is given instead of running them.
+    #[cfg(feature = "duckdb")]
+    struct MixedCaseWarehouse {
+        dialect: rocky_postgres::dialect::PostgresDialect,
+        statements: std::sync::Mutex<Vec<String>>,
+        queries: std::sync::Mutex<Vec<String>>,
+        outputs: &'static [&'static str],
+        stored: &'static [&'static str],
+    }
+
+    #[cfg(feature = "duckdb")]
+    impl MixedCaseWarehouse {
+        fn new(outputs: &'static [&'static str], stored: &'static [&'static str]) -> Self {
+            Self {
+                dialect: rocky_postgres::dialect::PostgresDialect::new(),
+                statements: std::sync::Mutex::default(),
+                queries: std::sync::Mutex::default(),
+                outputs,
+                stored,
+            }
+        }
+
+        /// The run was refused, named both columns and wrote nothing.
+        fn assert_refused<T>(&self, result: anyhow::Result<T>) {
+            let error = format!("{:#}", result.err().expect("the run is refused"));
+            assert!(
+                error.contains("columns \"Name\" and \"NAME\" would both be written"),
+                "{error}"
+            );
+            let statements = self.statements.lock().unwrap();
+            assert!(statements.is_empty(), "{statements:?}");
+        }
+
+        fn the_merge(&self) -> String {
+            let statements = self.statements.lock().unwrap();
+            statements
+                .iter()
+                .find(|s| s.contains("MERGE INTO"))
+                .unwrap_or_else(|| panic!("no MERGE in {statements:?}"))
+                .clone()
+        }
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for MixedCaseWarehouse {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.statements.lock().unwrap().push(sql.to_string());
+            Ok(())
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.queries.lock().unwrap().push(sql.to_string());
+            Ok(rocky_core::traits::QueryResult {
+                columns: self.outputs.iter().map(ToString::to_string).collect(),
+                rows: vec![],
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            table: &TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+            let names = if table.schema == "src" {
+                self.outputs
+            } else {
+                self.stored
+            };
+            Ok(cols(names))
+        }
+    }
+
+    /// #3201: a `merge` model writes the stored spelling of the target's
+    /// columns.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_model_writes_the_stored_column_spelling() {
+        let warehouse = MixedCaseWarehouse::new(&["Id", "Name", "ts"], &["Id", "Name", "ts"]);
+        try_run_merge_model_on(
+            &warehouse,
+            &warehouse.dialect,
+            "",
+            "SELECT \"Id\", \"Name\", ts FROM src.events",
+            &["Id", "Name", "ts"],
+            &[],
+        )
+        .await
+        .expect("the merge run succeeds");
+        let merge = warehouse.the_merge();
+        assert!(merge.contains("t.\"Id\" = s.\"Id\""), "{merge}");
+        assert!(merge.contains("\"Name\" = s.\"Name\""), "{merge}");
+    }
+
+    /// #3201: the target holds `"Name"` but not `"NAME"`. The MERGE would drop
+    /// one of the two and succeed, so the run is refused.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_model_refuses_two_columns_for_one_stored_column() {
+        for update_columns in [&[][..], &["Name", "NAME"], &["NAME"]] {
+            let warehouse = MixedCaseWarehouse::new(&["id", "Name", "NAME"], &["id", "Name"]);
+            let result = try_run_merge_model_on(
+                &warehouse,
+                &warehouse.dialect,
+                "",
+                "SELECT * FROM src.events",
+                &["id"],
+                update_columns,
+            )
+            .await;
+            warehouse.assert_refused(result);
+        }
+    }
+
+    /// #3201: so is a keyed `incremental` model, but not its `--full-refresh`,
+    /// which rebuilds the table with both columns.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_keyed_incremental_refuses_two_columns_for_one_stored_column() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inc.toml"),
+            "name = \"inc\"\n\n[strategy]\ntype = \"incremental\"\n\
+             timestamp_column = \"ts\"\nunique_key = [\"id\"]\n\n\
+             [target]\ncatalog = \"\"\nschema = \"tgt\"\ntable = \"inc\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("inc.sql"),
+            "SELECT * FROM src.events WHERE @incremental_filter",
+        )
+        .unwrap();
+        let model = rocky_core::models::load_model_pair(
+            &dir.path().join("inc.sql"),
+            &dir.path().join("inc.toml"),
+            None,
+        )
+        .unwrap();
+        let typed_models = indexmap::IndexMap::new();
+        let model_timings = std::collections::HashMap::new();
+        let surrogate_keys = std::collections::HashMap::new();
+        for full_refresh in [false, true] {
+            let warehouse =
+                MixedCaseWarehouse::new(&["id", "Name", "NAME", "ts"], &["id", "Name", "ts"]);
+            let result = super::execute_one_plain_model(
+                &model,
+                &warehouse,
+                &warehouse.dialect,
+                "inc",
+                std::time::Instant::now(),
+                super::ExecutionContext {
+                    record_upstream_reads: false,
+                    product_volumes: None,
+                    reviewed_first_run_fills: None,
+                    typed_models: &typed_models,
+                    model_timings: &model_timings,
+                    surrogate_keys: &surrogate_keys,
+                    full_refresh,
+                },
+            )
+            .await;
+            if full_refresh {
+                result.expect("the rebuild succeeds");
+            } else {
+                warehouse.assert_refused(result);
+            }
+        }
+    }
+
+    /// Runs the replication `merge` of `src.events` on `warehouse`.
+    #[cfg(feature = "duckdb")]
+    async fn replicate_by_merge(warehouse: &MixedCaseWarehouse) -> anyhow::Result<TableOutcome> {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            Arc::new(rocky_core::state::StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let pipeline = parse_pipeline(
+            r#"strategy = "merge"
+merge_keys = ["id"]
+timestamp_column = "ts"
+"#,
+        );
+        let task = column_match_task(vec![], vec![]);
+        process_table(warehouse, &state, &pipeline, &task, false).await
+    }
+
+    /// #3201: a replication `merge` table writes the stored spelling too. Its
+    /// recorded recipe is the one of the first run, which had no target columns.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_replication_table_writes_the_stored_column_spelling() {
+        let recipe = |outcome: TableOutcome| match outcome {
+            TableOutcome::Materialized(result) => {
+                result
+                    .materialization
+                    .recipe_identity
+                    .expect("a recipe is recorded")
+                    .recipe_hash
+            }
+            _ => panic!("the table is copied"),
+        };
+        let first = MixedCaseWarehouse::new(&["Id", "Name", "ts"], &[]);
+        let first_recipe = recipe(replicate_by_merge(&first).await.unwrap());
+
+        let second = MixedCaseWarehouse::new(&["Id", "Name", "ts"], &["Id", "Name", "ts"]);
+        let second_recipe = recipe(replicate_by_merge(&second).await.unwrap());
+        let merge = second.the_merge();
+        assert!(merge.contains("t.\"Id\" = s.\"Id\""), "{merge}");
+        assert!(merge.contains("\"Name\" = s.\"Name\""), "{merge}");
+        assert_eq!(first_recipe, second_recipe);
+    }
+
+    /// #3276: the MERGE after drift names the added column as it was added.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_replication_table_names_a_drift_added_column() {
+        let warehouse = MixedCaseWarehouse::new(&["Id", "NewCol", "ts"], &["Id", "ts"]);
+        replicate_by_merge(&warehouse).await.unwrap();
+        let merge = warehouse.the_merge();
+        assert!(merge.contains("\"NewCol\" = s.\"NewCol\""), "{merge}");
+    }
+
+    /// #3276: `MAX(...)` names the stored column after the load too.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_watermark_read_after_the_load_names_the_stored_column() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inc.toml"),
+            "name = \"inc\"\n\n[strategy]\ntype = \"incremental\"\n\
+             timestamp_column = \"Ts\"\n\n\
+             [target]\ncatalog = \"\"\nschema = \"tgt\"\ntable = \"inc\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("inc.sql"), "SELECT * FROM src.events").unwrap();
+        let model = rocky_core::models::load_model_pair(
+            &dir.path().join("inc.sql"),
+            &dir.path().join("inc.toml"),
+            None,
+        )
+        .unwrap();
+        let typed_models = indexmap::IndexMap::new();
+        let model_timings = std::collections::HashMap::new();
+        let surrogate_keys = std::collections::HashMap::new();
+        let warehouse = MixedCaseWarehouse::new(&["id", "Ts"], &["id", "Ts"]);
+        let output = super::execute_one_plain_model(
+            &model,
+            &warehouse,
+            &warehouse.dialect,
+            "inc",
+            std::time::Instant::now(),
+            super::ExecutionContext {
+                record_upstream_reads: false,
+                product_volumes: None,
+                reviewed_first_run_fills: None,
+                typed_models: &typed_models,
+                model_timings: &model_timings,
+                surrogate_keys: &surrogate_keys,
+                full_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+        // The run note names the columns the SQL compared.
+        assert!(
+            output
+                .notes
+                .iter()
+                .any(|n| n.contains("rows with \"Ts\" > MAX(\"Ts\")")),
+            "{:?}",
+            output.notes
+        );
+        let queries = warehouse.queries.lock().unwrap();
+        let reads: Vec<&String> = queries.iter().filter(|q| q.contains("MAX(")).collect();
+        // One read before the load and one after it.
+        assert_eq!(reads.len(), 2, "{queries:?}");
+        assert!(reads.iter().all(|q| q.contains("MAX(\"Ts\")")), "{reads:?}");
+    }
+
+    /// #3201: replication refuses two source columns for one stored column.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_replication_table_refuses_two_columns_for_one_stored_column() {
+        let warehouse = MixedCaseWarehouse::new(&["id", "Name", "NAME"], &["id", "Name"]);
+        warehouse.assert_refused(replicate_by_merge(&warehouse).await);
+    }
+
     #[cfg(feature = "duckdb")]
     async fn merge_fixture() -> rocky_duckdb::adapter::DuckDbWarehouseAdapter {
         use rocky_core::traits::WarehouseAdapter;
@@ -37360,7 +37733,7 @@ timestamp_column = "ts"
         Mock::given(method("POST"))
             .and(path("/bigquery/v2/projects/test-project/queries"))
             .and(body_partial_json(serde_json::json!({
-                "query": "SELECT MAX(ts) FROM `test-project`.`dataset`.`events`",
+                "query": "SELECT MAX(`ts`) FROM `test-project`.`dataset`.`events`",
                 "formatOptions": {"useInt64Timestamp": true}
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -37425,7 +37798,7 @@ timestamp_column = "ts"
         assert_eq!(persisted, expected);
         assert_eq!(
             dialect.watermark_where("ts", Some(&persisted)).unwrap(),
-            "WHERE ts > TIMESTAMP '3000-01-01 00:00:00.000002'"
+            "WHERE `ts` > TIMESTAMP '3000-01-01 00:00:00.000002'"
         );
         server.verify().await;
     }
@@ -41211,6 +41584,94 @@ backend = "local"
         conn.execute_sql("CREATE TABLE main.fct AS SELECT 'kept' AS order_id")
             .expect("existing table");
         (dir, models)
+    }
+
+    /// #3273: `Main.Orders` and `main.orders` are two tables on ClickHouse, so
+    /// the source is described, and keyed, as the SQL spells it. A warehouse
+    /// that ignores case keeps the lower-cased name.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn sources_are_described_as_spelled_where_names_match_exactly() {
+        use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+
+        /// Records each table it is asked to describe.
+        struct Recorder {
+            dialect: rocky_duckdb::dialect::DuckDbSqlDialect,
+            described: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl WarehouseAdapter for Recorder {
+            fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+                &self.dialect
+            }
+
+            async fn execute_statement(&self, _: &str) -> rocky_core::traits::AdapterResult<()> {
+                unreachable!("a describe writes nothing")
+            }
+
+            async fn execute_query(
+                &self,
+                _: &str,
+            ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+                unreachable!("a describe runs no query")
+            }
+
+            async fn describe_table(
+                &self,
+                table: &TableRef,
+            ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+                self.described
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}.{}", table.schema, table.table));
+                Ok(vec![ColumnInfo {
+                    name: "order_id".to_string(),
+                    data_type: "BIGINT".to_string(),
+                    nullable: true,
+                }])
+            }
+        }
+
+        let clickhouse = TargetDialects::uniform(OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        });
+        let duckdb = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
+        for (dialects, expected) in [(clickhouse, "Main.Orders"), (duckdb, "main.orders")] {
+            let (dir, models) = described_source_fixture("Int64");
+            write_plain_model(&models, "fct", "SELECT order_id FROM Main.Orders");
+            let config = rocky_compiler::compile::CompilerConfig {
+                target_dialects: dialects,
+                strict_contracts: false,
+                models_dir: models,
+                contracts_dir: Some(dir.path().join("contracts")),
+                required_explicit_contract_model: None,
+                source_schemas: Default::default(),
+                mask: Default::default(),
+                allow_unmasked: vec![],
+                project_freshness: Default::default(),
+                run_vars: rocky_core::run_vars::RunVars::new(),
+                source_provenance: Default::default(),
+                preserve_authored_sql: false,
+                external_dependencies: Default::default(),
+                project: None,
+            };
+            let compiled = rocky_compiler::compile::compile(&config).expect("compile");
+            let warehouse = Recorder {
+                dialect: rocky_duckdb::dialect::DuckDbSqlDialect::plain(),
+                described: Default::default(),
+            };
+            let described = super::describe_sources_for_unchecked_contract_types(
+                &compiled,
+                &config.source_schemas,
+                &config.external_dependencies,
+                &warehouse,
+            )
+            .await;
+            assert_eq!(*warehouse.described.lock().unwrap(), vec![expected]);
+            assert_eq!(described.keys().collect::<Vec<_>>(), vec![expected]);
+        }
     }
 
     /// With no known source schema the compile cannot infer `order_id`, so
@@ -45085,6 +45546,138 @@ auto_create_schemas = true
             "producer layers strictly before its physical reader"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Compile the models in `models_dir` for a project that runs only on
+    /// ClickHouse, or on DuckDB.
+    fn compile_for(
+        models_dir: &std::path::Path,
+        clickhouse: bool,
+    ) -> rocky_compiler::compile::CompileResult {
+        use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+        let target = if clickhouse {
+            OperandTarget::Targets {
+                dialects: Vec::new(),
+                unruled: vec!["clickhouse".to_string()],
+            }
+        } else {
+            Some(OperandDialect::DuckDb).into()
+        };
+        rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: models_dir.to_path_buf(),
+            target_dialects: TargetDialects::uniform(target),
+            ..Default::default()
+        })
+        .expect("compile models")
+    }
+
+    /// #3230: `Orders` and `orders` are two tables on ClickHouse, so a read in
+    /// another case is not ordered after the model that writes `orders`.
+    #[test]
+    fn a_physical_read_in_another_case_orders_nothing_on_clickhouse() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        write_model_with_target(tmp.path(), "orders", "SELECT 1 AS id", "main", "orders");
+        write_model_with_target(
+            tmp.path(),
+            "reader",
+            "SELECT id FROM main.Orders",
+            "main",
+            "reader",
+        );
+        for (clickhouse, layers) in [(true, 1), (false, 2)] {
+            let mut compiled = compile_for(tmp.path(), clickhouse);
+            super::augment_physical_read_edges(
+                &mut compiled,
+                false,
+                None,
+                false,
+                &BTreeSet::new(),
+                &mut Vec::new(),
+            )
+            .expect("augmentation");
+            assert_eq!(
+                compiled.project.layers.len(),
+                layers,
+                "clickhouse={clickhouse}: {:?}",
+                compiled.project.layers
+            );
+        }
+    }
+
+    /// #3230: the same rule for the order and the withholding of a run with
+    /// `[resilience] contain_failures`, the default. `a` and `b` read each
+    /// other's names in another case, which is no cycle on ClickHouse.
+    #[test]
+    fn containment_ignores_a_read_in_another_case_on_clickhouse() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        for (name, sql) in [
+            ("orders", "SELECT 1 AS id"),
+            ("bare", "SELECT id FROM Orders"),
+            ("qualified", "SELECT id FROM main.Orders"),
+            ("spelled", "SELECT id FROM main.orders"),
+            ("a", "SELECT id FROM main.B"),
+            ("b", "SELECT id FROM main.A"),
+        ] {
+            write_model_with_target(tmp.path(), name, sql, "main", name);
+        }
+        for clickhouse in [true, false] {
+            let compiled = compile_for(tmp.path(), clickhouse);
+            let mut ledger = super::containment_ledger(
+                &compiled.project,
+                &super::super::containment::TwoPartReading::SchemaTable,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+            );
+            let plan = ledger.augmented_layers();
+            assert_eq!(
+                plan.cyclic.is_empty(),
+                clickhouse,
+                "clickhouse={clickhouse}: {:?}",
+                plan.cyclic
+            );
+            let layer_of = |name: &str| {
+                plan.layers
+                    .iter()
+                    .position(|layer| layer.iter().any(|m| m == name))
+                    .unwrap_or_else(|| panic!("{name}: {:?}", plan.layers))
+            };
+            assert_eq!(layer_of("spelled"), 1);
+            ledger.poison("orders");
+            assert!(ledger.evaluate("spelled").is_some());
+            for reader in ["bare", "qualified"] {
+                assert_eq!(
+                    (layer_of(reader), ledger.evaluate(reader).is_none()),
+                    if clickhouse { (0, true) } else { (1, false) },
+                    "{reader}, clickhouse={clickhouse}"
+                );
+            }
+        }
+    }
+
+    /// #3230: `--defer` reads `orders` from elsewhere although the reader also
+    /// names `main.Orders`, which is another table on ClickHouse.
+    #[test]
+    fn a_read_in_another_case_does_not_keep_a_deferred_edge_local_on_clickhouse() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        write_model_with_target(tmp.path(), "orders", "SELECT 1 AS id", "main", "orders");
+        write_model_with_target(
+            tmp.path(),
+            "reader",
+            "SELECT a.id FROM orders AS a JOIN main.Orders AS b ON a.id = b.id",
+            "main",
+            "reader",
+        );
+        let selected = BTreeSet::from(["reader".to_string()]);
+        for clickhouse in [true, false] {
+            let compiled = compile_for(tmp.path(), clickhouse);
+            let edges = super::deferred_externalized_edges_for(
+                &compiled,
+                "reader",
+                &selected,
+                &super::super::containment::TwoPartReading::SchemaTable,
+            );
+            assert_eq!(edges.contains_key("reader"), clickhouse, "{edges:?}");
+        }
     }
 
     /// A derived physical-read edge orders the run; it is not part of a
@@ -53217,6 +53810,40 @@ auto_create_schemas = true
             ),
             "--force-rebuild must force a build even when every skip clause holds"
         );
+    }
+
+    /// #3290: the column-skip baseline is found by model name when the record
+    /// holds another table name.
+    #[test]
+    fn column_skip_baseline_is_found_by_model_name_not_table_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state")).unwrap();
+        let record: rocky_core::state::RunRecord = serde_json::from_value(serde_json::json!({
+            "run_id": "run-prior",
+            "started_at": "2026-12-01T00:00:00Z",
+            "finished_at": "2026-12-01T00:00:00Z",
+            "status": "Success",
+            "trigger": "Manual",
+            "config_hash": "cfg",
+            "run_scope": "production",
+            "models_executed": [{
+                "model_name": "fct_v2",
+                "started_at": "2026-12-01T00:00:00Z",
+                "finished_at": "2026-12-01T00:00:00Z",
+                "duration_ms": 1,
+                "rows_affected": null,
+                "status": "success",
+                "sql_hash": "h",
+                "output_target": {
+                    "model": "fct", "catalog": "cat", "schema": "sch", "table": "fct_v2"
+                },
+            }],
+        }))
+        .unwrap();
+        store.record_run(&record).unwrap();
+
+        assert!(latest_execution_with_run_id(&store, "fct").is_some());
+        assert!(latest_execution_with_run_id(&store, "fct_v2").is_none());
     }
 
     /// #1332 wiring: the column-skip gate must find a prior build however far
