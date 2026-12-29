@@ -98,6 +98,18 @@ class Pick(unittest.TestCase):
         old = [{"created_at": "2026-01-01T11:00:00Z", "workflow_run": MAIN_RUN}] * 50
         self.assertIsNotNone(self.run_pick([pr(number=5)], inputs=old))
 
+    def test_change_id_ignores_unchanged_lines_around_the_change(self):
+        near = ENGINE.replace("+a\n", " an entry\n+a\n another entry\n")
+        self.assertEqual(rt.change_id(ENGINE), rt.change_id(near))
+        self.assertEqual(rt.change_id(ENGINE), rt.change_id(near.replace("an entry", "a new neighbour")))
+        for other in (ENGINE.replace("+a", "-a"), ENGINE.replace("x.rs", "y.rs"), ENGINE + "+b\n"):
+            self.assertNotEqual(rt.change_id(ENGINE), rt.change_id(other))
+
+    def test_a_rename_into_the_engine_counts(self):
+        moved = "diff --git a/docs/x.rs b/engine/x.rs\nsimilarity index 100%\nrename from docs/x.rs\nrename to engine/x.rs\n"
+        with mock.patch.dict(globals(), ENGINE=moved):
+            self.assertEqual(self.run_pick([pr(number=5)])[0], 5)
+
     def test_change_id_ignores_moved_lines_only(self):
         moved = ENGINE.replace("1..2", "3..4").replace("@@ -1 +1 @@ fn a", "@@ -90 +91 @@ fn b")
         self.assertEqual(rt.change_id(ENGINE), rt.change_id(moved))
@@ -116,6 +128,7 @@ class Pick(unittest.TestCase):
                 rt.post("7", str(body))
             self.assertTrue(any(str(part).endswith(want) for part in run.call_args[0][0]), want)
             self.assertIn(f"body=@{body}", run.call_args[0][0])
+            self.assertEqual("PATCH" in run.call_args[0][0], "comments/4" in want)
         body.write_text("something else")
         with self.assertRaises(rt.Refused):
             rt.post("7", str(body))

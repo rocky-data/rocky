@@ -121,10 +121,16 @@ def split_diff(diff):
 
 
 def change_id(diff):
-    """One id for one change. Merging `main` into the branch moves lines but keeps the id."""
-    # The `index` line is the only trace of a binary file's new content.
-    kept = [re.sub(r"^@@ .*? @@.*", "@@", line) for part in re.split(r"(?m)^(?=diff --git )", diff)
-            for line in part.splitlines() if "\nBinary files " in part or not line.startswith("index ")]
+    """One id for one change: the file headers and the added and removed lines.
+
+    Merging `main` into the branch changes line numbers and the unchanged lines around a change
+    (often in a changelog), so those are left out. The same lines moved elsewhere in a file keep the id.
+    """
+    kept = []
+    for part in re.split(r"(?m)^(?=diff --git )", diff):
+        # The `index` line is the only trace of a binary file's new content.
+        drop = ("@@", " ", "\\", "similarity index ") + (() if "\nBinary files " in part else ("index ",))
+        kept += [line for line in part.split("\n") if line and not line.startswith(drop)]
     return hashlib.sha256("\n".join(kept).encode()).hexdigest()[:16]
 
 
@@ -158,7 +164,7 @@ def pick(now=None):
             diff = gh(f"repos/{REPO}/compare/main...{head}", accept="application/vnd.github.diff")
         except (Refused, UnicodeDecodeError):
             continue  # another account, a fork, or a diff that cannot be read
-        if not re.search(r"(?m)^diff --git \"?a/engine/", diff):
+        if not re.search(r"(?m)^diff --git (?:\"?a/|.* \"?b/)engine/", diff):
             continue
         marker = f"reviewed-{int(pr['number'])}-{change_id(diff)}"
         if not artifacts(marker):
