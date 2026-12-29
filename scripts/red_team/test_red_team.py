@@ -1,5 +1,11 @@
 """Run with: python3 -m unittest discover -s scripts/red_team"""
+import json
+import re
+import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
 
 import red_team as rt
 
@@ -41,6 +47,65 @@ class Gate(unittest.TestCase):
         for name, (value, head) in cases.items():
             with self.subTest(name), self.assertRaises(rt.Refused):
                 rt.check_pr(value, head, {HEAD, OLD})
+
+
+MAIN_RUN = {"head_branch": "main", "repository_id": 1, "head_repository_id": 1}
+NOW = datetime(2026, 1, 2, 12, tzinfo=timezone.utc)
+ENGINE = "diff --git a/engine/x.rs b/engine/x.rs\nindex 1..2 100644\n@@ -1 +1 @@ fn a\n+a\n"
+
+
+class Pick(unittest.TestCase):
+    def run_pick(self, prs, taken=(), inputs=()):
+        def fake(path, accept="", pages=False):
+            if "/pulls?" in path:
+                return json.dumps(prs)
+            if "/compare/" in path:
+                return ENGINE if path.endswith(HEAD) else ENGINE.replace("engine/", "docs/")
+            name = re.search(r"&name=([\w-]+)$", path).group(1)
+            return json.dumps({"artifacts": list(inputs) if name == "input" else [a for a in taken if a["name"] == name]})
+
+        with mock.patch.object(rt, "gh", fake):
+            return rt.pick(NOW)
+
+    def test_takes_an_own_engine_change_once(self):
+        found = self.run_pick([pr(number=5)])
+        self.assertEqual(found[:2], (5, HEAD))
+        taken = {"name": found[2], "workflow_run": MAIN_RUN}
+        self.assertIsNone(self.run_pick([pr(number=5)], [taken]))
+        for run in ({**MAIN_RUN, "head_branch": "x"}, {**MAIN_RUN, "head_repository_id": 2}, {"head_branch": "main"}, None):
+            self.assertEqual(self.run_pick([pr(number=5)], [{**taken, "workflow_run": run}]), found)
+
+    def test_skips_the_rest(self):
+        skipped = [pr(number=1, user={"id": 666}), pr(number=2, draft=True), pr(number=3, base={"ref": "dev"}),
+                   pr(number=4, head={"sha": HEAD, "repo": {"full_name": "x/rocky"}}),
+                   pr(number=6, head={"sha": OLD, "repo": {"full_name": rt.REPO}})]
+        self.assertIsNone(self.run_pick(skipped))
+        self.assertEqual(self.run_pick([*skipped, pr(number=7)])[0], 7)
+
+    def test_daily_limit(self):
+        def used(count, day):
+            return [{"created_at": f"2026-01-{day}T13:00:00Z", "workflow_run": MAIN_RUN}] * count
+
+        self.assertIsNone(self.run_pick([pr(number=5)], inputs=used(rt.DAILY_LIMIT, "01")))
+        self.assertIsNotNone(self.run_pick([pr(number=5)], inputs=used(rt.DAILY_LIMIT - 1, "01")))
+        old = [{"created_at": "2026-01-01T11:00:00Z", "workflow_run": MAIN_RUN}] * 50
+        self.assertIsNotNone(self.run_pick([pr(number=5)], inputs=old))
+
+    def test_change_id_ignores_moved_lines_only(self):
+        moved = ENGINE.replace("1..2", "3..4").replace("@@ -1 +1 @@ fn a", "@@ -90 +91 @@ fn b")
+        self.assertEqual(rt.change_id(ENGINE), rt.change_id(moved))
+        self.assertNotEqual(rt.change_id(ENGINE), rt.change_id(ENGINE.replace("+a", "+b")))
+
+    def test_post_updates_only_its_own_comment(self):
+        body = Path(tempfile.mkdtemp()) / "r.md"
+        body.write_text(rt.report(DATA, result(), "opus"))
+        bot = {"id": rt.BOT_ID}
+        others = [{"id": 1, "user": {"id": 666}, "body": rt.TITLE}, {"id": 2, "user": bot, "body": "preview"}]
+        for comments, want in ((others, "issues/7/comments"), ([*others, {"id": 3, "user": bot, "body": rt.TITLE + "x"}], "issues/comments/3")):
+            with mock.patch.object(rt, "gh", return_value=json.dumps(comments)), \
+                    mock.patch.object(rt.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                rt.post("7", str(body))
+            self.assertTrue(any(str(part).endswith(want) for part in run.call_args[0][0]), want)
 
 
 class Text(unittest.TestCase):

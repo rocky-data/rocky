@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
 """Red-team trial: collect one pull request as data, then turn a model's verdict into a comment.
 
+    red_team.py pick                                             needs GH_TOKEN; the next change to review, if any
     red_team.py collect --pr N [--head SHA] --out input.json     needs GH_TOKEN, no model credential
     red_team.py prompt  --in input.json --out prompt.txt         no network
     red_team.py verdict --result raw.json --out result.json      no network; keeps only the verdict
     red_team.py report  --in input.json --result result.json     no network; prints the comment
+    red_team.py post    --pr N --body report.md                  needs GH_TOKEN that may comment
 
 Nothing from the pull request is ever checked out, built or run. The verdict is advice in a trial:
 no other script or rule may read it as a review record.
 """
 import argparse
+import hashlib
 import json
 import re
 import secrets
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 REPO = "rocky-data/rocky"
 OWNER_ID = 15011339  # the maintainer's account: only its pull requests and issues are read
+BOT_ID = 41898282  # github-actions[bot]
+TITLE = "**Automatic review, trial: "  # the start of every comment this posts
+DAILY_LIMIT = 8  # reviews in 24 hours, started by hand or by the timer
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 SAFE_PATH_RE = re.compile(r"[\w./+-]+", re.A)  # the only paths printed as they are
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
@@ -111,6 +118,61 @@ def split_diff(diff):
     if len(out) != len(re.findall(r"(?m)^diff --git ", diff)):
         raise Refused("a file name in the diff cannot be read")
     return out
+
+
+def change_id(diff):
+    """One id for one change. Merging `main` into the branch moves lines but keeps the id."""
+    kept = [re.sub(r"^@@ .*? @@.*", "@@", line) for line in diff.splitlines() if not line.startswith("index ")]
+    return hashlib.sha256("\n".join(kept).encode()).hexdigest()[:16]
+
+
+def from_main(artifacts):
+    """Artifacts of runs on this repository's `main`. A run on any other branch or on a fork could fake one."""
+    runs = [(a, a.get("workflow_run") or {}) for a in artifacts]
+    return [a for a, run in runs
+            if run.get("head_branch") == "main" and run.get("repository_id") is not None
+            and run.get("head_repository_id") == run["repository_id"]]
+
+
+def artifacts(name):
+    return from_main(json.loads(gh(f"repos/{REPO}/actions/artifacts?per_page=100&name={name}"))["artifacts"])
+
+
+def pick(now=None):
+    """(number, head, marker) of the next open engine change that has no review yet, or None."""
+    since = (now or datetime.now(timezone.utc)) - timedelta(days=1)
+    recent = [a for a in artifacts("input") if datetime.fromisoformat(a["created_at"].replace("Z", "+00:00")) > since]
+    if len(recent) >= DAILY_LIMIT:
+        print(f"the limit of {DAILY_LIMIT} reviews in 24 hours is reached", file=sys.stderr)
+        return None
+    query = "state=open&base=main&sort=updated&direction=desc&per_page=100"
+    for pr in pages(gh(f"repos/{REPO}/pulls?{query}", pages=True)):
+        if pr.get("draft"):
+            continue
+        try:
+            head = check_pr(pr, "", set())
+            diff = gh(f"repos/{REPO}/compare/main...{head}", accept="application/vnd.github.diff")
+        except (Refused, UnicodeDecodeError):
+            continue  # another account, a fork, or a diff that cannot be read
+        if not re.search(r"(?m)^diff --git .*\bb/engine/", diff):
+            continue
+        marker = f"reviewed-{int(pr['number'])}-{change_id(diff)}"
+        if not artifacts(marker):
+            return int(pr["number"]), head, marker
+    return None
+
+
+def post(number, body):
+    """Update this trial's comment on the pull request, or add the first one."""
+    if not Path(body).read_text().startswith(TITLE):
+        raise Refused("the text is not a trial report")
+    comments = pages(gh(f"repos/{REPO}/issues/{number}/comments?per_page=100", pages=True))
+    mine = [c["id"] for c in comments
+            if (c.get("user") or {}).get("id") == BOT_ID and (c.get("body") or "").startswith(TITLE)]
+    target = ["-X", "PATCH", f"repos/{REPO}/issues/comments/{mine[-1]}"] if mine else [f"repos/{REPO}/issues/{number}/comments"]
+    out = subprocess.run(["gh", "api", *target, "-F", f"body=@{body}"], capture_output=True, text=True, timeout=120)
+    if out.returncode:
+        raise Refused("cannot post the comment")
 
 
 def excerpt(text, diff_part, window, whole=WHOLE_FILE):
@@ -251,7 +313,7 @@ def report(data, result, model):
         (blocking if finding["severity"] == "blocking" else nits).append(line)
     word = "BLOCK" if blocking else "CLEAN with nits" if nits else "CLEAN"
     out = [
-        f"**Automatic review, trial: {word}**",
+        f"{TITLE}{word}**",
         "",
         f"Head {data['head'][:9]}. Reviewer: {plain(model, 20)}, read-only, sees the diff and the changed files only. "
         "This is a trial. It does not count as a review and blocks nothing.",
@@ -292,15 +354,25 @@ def main(argv=None):
     p.add_argument("--result", required=True)
     p.add_argument("--out", required=True)
     sub.add_parser("schema")
+    sub.add_parser("pick")
+    p = sub.add_parser("post")
+    p.add_argument("--pr", required=True)
+    p.add_argument("--body", required=True)
     args = parser.parse_args(argv)
     try:
+        if "pr" in args and not re.fullmatch(r"[1-9][0-9]{0,6}", args.pr):
+            raise Refused("the pull request must be a number")
         if args.cmd == "schema":
             print(json.dumps(SCHEMA))
+        elif args.cmd == "pick":
+            found = pick()
+            if found:
+                print("pr={}\nhead={}\nmarker={}".format(*found))
+        elif args.cmd == "post":
+            post(args.pr, args.body)
         elif args.cmd == "verdict":
             Path(args.out).write_text(json.dumps(verdict_only(json.loads(Path(args.result).read_text()))))
         elif args.cmd == "collect":
-            if not re.fullmatch(r"[1-9][0-9]{0,6}", args.pr):
-                raise Refused("the pull request must be a number")
             data = collect(args.pr, args.head)
             Path(args.out).write_text(json.dumps(data))
             print(f"#{data['pr']} at {data['head']}: {len(data['paths'])} files, {len(data['diff'])} diff characters, "
