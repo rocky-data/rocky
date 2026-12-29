@@ -1038,13 +1038,20 @@ fn compute_model_typecheck(
     let unread_rename = has_rename_name && matches!(inference, Some(None));
     let real_rename = unread_rename || notes.real_rename.get() || output_names.has_real_rename();
     let untyped_keys = notes.untyped_keys.into_inner();
+    // The same holds for a `USING` or `NATURAL` key: a failed inference may
+    // not have read the join, so no column's lineage type is safe (#3336).
+    let unread_merge = matches!(inference, Some(None))
+        && model_by_name.get(model_name).is_some_and(|m| {
+            sql_mentions_merging_join(&m.sql) && sql_has_merging_join(&m.sql, dialect)
+        });
     let inference = inference.filter(|answer| {
         real_rename
+            || unread_merge
             || !untyped_keys.is_empty()
             || (needs_inference && (answer.is_some() || !sum_only_inference))
     });
     // Lineage may have typed a column from another one.
-    let lineage_is_unsure = renames_columns || real_rename;
+    let lineage_is_unsure = renames_columns || real_rename || unread_merge;
     // Inference was needed and could not answer (a query form it does not
     // read, mismatched set-operation branches). Lineage then holds only a
     // guess, so claim nothing it cannot back: every column is nullable, and a
@@ -6196,6 +6203,50 @@ fn sql_mentions_set_operation(sql: &str) -> bool {
 fn sql_mentions_merging_join(sql: &str) -> bool {
     sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|w| w.eq_ignore_ascii_case("using") || w.eq_ignore_ascii_case("natural"))
+}
+
+/// Whether `sql` has a join with a `USING` or `NATURAL` constraint that
+/// merges its keys, at any depth. A query that does not parse answers `true`.
+fn sql_has_merging_join(sql: &str, dialect: ParseDialect) -> bool {
+    use sqlparser::ast::{Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    fn merges(from: &ast::TableWithJoins) -> bool {
+        from.joins
+            .iter()
+            .any(|join| merging_constraint(&join.join_operator).is_some())
+    }
+    fn body_merges(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(select) => select.from.iter().any(merges),
+            SetExpr::SetOperation { left, right, .. } => body_merges(left) || body_merges(right),
+            // A nested query is visited on its own.
+            _ => false,
+        }
+    }
+
+    struct Finder;
+    impl Visitor for Finder {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+            if body_merges(&query.body) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            match factor {
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } if merges(table_with_joins) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    dialect
+        .parse(sql)
+        .map_or(true, |statements| statements.visit(&mut Finder).is_break())
 }
 
 /// Whether a plain `CAST(x AS target)` can return NULL (or fail) for a
@@ -19393,6 +19444,74 @@ mod tests {
         assert_eq!(
             typecheck_over_decimal_t("with v as (values (1)) select sum(x) as c from t group by n"),
             vec![("c".to_string(), RockyType::Int64, true)]
+        );
+    }
+
+    /// The columns of `sources` as the semantic graph reads them.
+    fn external_columns_of(
+        sources: &HashMap<String, Vec<TypedColumn>>,
+    ) -> HashMap<String, Vec<rocky_ir::ColumnInfo>> {
+        sources
+            .iter()
+            .map(|(name, columns)| {
+                let columns = columns
+                    .iter()
+                    .map(|col| rocky_ir::ColumnInfo {
+                        name: col.name.clone(),
+                        data_type: "BIGINT".to_string(),
+                        nullable: col.nullable,
+                    })
+                    .collect();
+                (name.clone(), columns)
+            })
+            .collect()
+    }
+
+    /// #3336: a failed inference (a `VALUES` CTE) may not have read a
+    /// `USING` or `NATURAL` join, so no column keeps one side's type.
+    #[test]
+    fn a_failed_inference_over_a_merging_join_claims_no_type() {
+        let sources = HashMap::from([
+            (
+                "a".to_string(),
+                source_schema(&[("n", RockyType::Int64, false)]),
+            ),
+            (
+                "b".to_string(),
+                source_schema(&[("n", RockyType::String, false)]),
+            ),
+        ]);
+        let typed = |sql: &str| {
+            let project = Project::from_models(vec![make_model("m", sql)]).unwrap();
+            let graph = build_semantic_graph(&project, &external_columns_of(&sources)).unwrap();
+            let result = typecheck_project_for_targets(
+                &graph,
+                &sources,
+                &project.models,
+                None,
+                &TargetDialects::uniform(duckdb()),
+            );
+            result.typed_models["m"]
+                .iter()
+                .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                .collect::<Vec<_>>()
+        };
+        let unclaimed = vec![("n".to_string(), RockyType::Unknown, true)];
+        for query in [
+            "SELECT * FROM a AS l RIGHT JOIN b AS r USING (n)",
+            "SELECT * FROM a AS l NATURAL RIGHT JOIN b AS r",
+            "SELECT n FROM (a AS l RIGHT JOIN b AS r USING (n))",
+            "SELECT * FROM (SELECT * FROM a AS l RIGHT JOIN b AS r USING (n)) AS q",
+        ] {
+            let sql = format!("WITH v AS (VALUES (1)) {query}");
+            assert_eq!(typed(&sql), unclaimed, "{sql}");
+        }
+        // The word alone, with no such join, wipes nothing.
+        let sql = "WITH v AS (VALUES (1)) SELECT n FROM a -- natural key";
+        assert_eq!(
+            typed(sql),
+            vec![("n".to_string(), RockyType::Int64, true)],
+            "{sql}"
         );
     }
 
