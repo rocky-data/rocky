@@ -1128,6 +1128,11 @@ fn compute_model_typecheck(
             {
                 col.data_type = RockyType::Unknown;
                 col.nullable |= inferred_col.nullable;
+                // The type is unknown, but the two exact non-null answers
+                // below still hold (#3335).
+                if (coalesce || exact_null) && !inferred_col.nullable {
+                    col.nullable = false;
+                }
                 continue;
             }
             // A `COALESCE` is NULL only when every argument is. Inference
