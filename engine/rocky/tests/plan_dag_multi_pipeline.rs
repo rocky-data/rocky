@@ -496,3 +496,88 @@ fn plan_dag_on_two_replication_pipelines_ignores_a_broken_models_dir() {
         fs::write(models.join("bad.toml"), "[target\n").expect("write broken toml");
     });
 }
+
+/// A `[pipeline.land]` with a new target schema.
+fn move_land_target(dir: &Path) {
+    let path = dir.join("rocky.toml");
+    let toml = fs::read_to_string(&path).expect("read rocky.toml");
+    let edited = toml.replace("landed__{source}", "elsewhere__{source}");
+    assert_ne!(toml, edited, "the edit must change the config");
+    fs::write(&path, edited).expect("write rocky.toml");
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("spawn git");
+    assert!(out.status.success(), "git {args:?}: {}", describe(&out));
+}
+
+/// #3355: an approved `--dag` plan covers the config it was made with. An edit
+/// to `rocky.toml` after the approval refuses the apply before any write, also
+/// when the project has no transformation pipeline. The unedited config
+/// applies.
+#[test]
+fn apply_refuses_an_approved_dag_plan_whose_config_changed() {
+    let transform = "\n[pipeline.transform]\ntype = \"transformation\"\n\n\
+                     [pipeline.transform.target]\nadapter = \"default\"\n";
+    for (case, extra_toml, models) in [
+        ("replication only", "", false),
+        ("model files no pipeline runs", "", true),
+        ("a transformation pipeline with a model", transform, true),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let db = dir.join("fixture.duckdb");
+        {
+            let conn = duckdb::Connection::open(&db).expect("open duckdb");
+            conn.execute_batch(SEED_SQL).expect("seed sql");
+            conn.execute_batch(LAND_SEED_SQL).expect("land seed sql");
+        }
+        let config = format!("{TWO_REPLICATIONS_TOML}{extra_toml}");
+        fs::write(dir.join("rocky.toml"), &config).expect("write rocky.toml");
+        fs::create_dir(dir.join("models")).expect("mkdir models");
+        if models {
+            fs::write(dir.join("models/stg_orders.sql"), MODEL_SQL).expect("write model sql");
+            fs::write(dir.join("models/stg_orders.toml"), MODEL_TOML).expect("write model toml");
+        }
+        git(dir, &["init", "-q"]);
+        git(dir, &["add", "rocky.toml"]);
+        git(dir, &["commit", "-qm", "project"]);
+
+        let plan = rocky(
+            dir,
+            &["plan", "--dag", "--principal", "agent", "--output", "json"],
+        );
+        assert!(plan.status.success(), "{case}: {}", describe(&plan));
+        let output: serde_json::Value = serde_json::from_slice(&plan.stdout).expect("plan JSON");
+        let plan_id = output["plan_id"].as_str().expect("plan_id");
+        let review = rocky(dir, &["review", plan_id, "--approve", "--output", "json"]);
+        assert!(review.status.success(), "{case}: {}", describe(&review));
+
+        move_land_target(dir);
+        let apply = rocky(dir, &["apply", plan_id, "--output", "json"]);
+        assert!(!apply.status.success(), "{case}: {}", describe(&apply));
+        assert!(
+            String::from_utf8_lossy(&apply.stderr).contains("plan_config_changed"),
+            "{case}: {}",
+            describe(&apply)
+        );
+        for schema in ["elsewhere__payments", "landed__payments"] {
+            assert_eq!(table_count(&db, schema, "payments"), 0, "{case}: {schema}");
+        }
+
+        fs::write(dir.join("rocky.toml"), &config).expect("restore rocky.toml");
+        let apply = rocky(dir, &["apply", plan_id, "--output", "json"]);
+        assert!(apply.status.success(), "{case}: {}", describe(&apply));
+        assert_eq!(
+            table_count(&db, "landed__payments", "payments"),
+            1,
+            "{case}"
+        );
+    }
+}
