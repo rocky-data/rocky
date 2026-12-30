@@ -498,6 +498,57 @@ def test_run_cli_partial_raises_when_not_allowed():
     assert "boom" in exc.value.stderr_tail
 
 
+@pytest.mark.parametrize("allow_partial", [True, False])
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        '{"tables": [',
+        '{"command": "run"',
+        '{"command": "run"} trailing',
+        '[{"command": "run"}]',
+        '"run"',
+    ],
+)
+def test_run_cli_nonzero_exit_without_a_complete_object_is_a_failure(stdout, allow_partial, caplog):
+    client = _client()
+    proc = _fake_popen(stdout=stdout, stderr="boom\n", returncode=2)
+    with (
+        caplog.at_level("INFO"),
+        patch("rocky_sdk.client.subprocess.Popen", return_value=proc),
+        pytest.raises(RockyCommandError) as exc,
+    ):
+        client.run_cli(["run"], allow_partial=allow_partial)
+    assert type(exc.value) is RockyCommandError
+    assert exc.value.returncode == 2
+    assert "boom" in exc.value.stderr_tail
+    assert "outcome=failure" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "call",
+    [lambda c: c.compile(), lambda c: c.apply("a" * 64)],
+    ids=["compile", "apply"],
+)
+def test_typed_method_reports_cut_off_json_as_a_command_failure(call):
+    client = _client()
+    proc = _fake_popen(stdout='{"tables": [', stderr="boom\n", returncode=2)
+    with (
+        patch("rocky_sdk.client.subprocess.Popen", return_value=proc),
+        pytest.raises(RockyCommandError) as exc,
+    ):
+        call(client)
+    assert type(exc.value) is RockyCommandError
+    assert exc.value.returncode == 2
+    assert "boom" in exc.value.stderr_tail
+
+
+def test_run_cli_zero_exit_returns_stdout_without_parsing_it():
+    client = _client()
+    proc = _fake_popen(stdout='{"tables": [', returncode=0)
+    with patch("rocky_sdk.client.subprocess.Popen", return_value=proc):
+        assert client.run_cli(["run"]) == '{"tables": ['
+
+
 def test_run_cli_hard_failure_carries_stderr_tail():
     client = _client()
     proc = _fake_popen(stdout="not json", stderr="line1\nfatal: nope\n", returncode=1)

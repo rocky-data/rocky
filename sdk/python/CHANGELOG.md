@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The generated `JobStatus` and `JobListOutput` models lose `principal` and gain `from_scheduler`, `True` for a job the server's scheduler started (#3119). Use `actor` for the person who submitted a job.
 
+### Fixed
+
+- **A failed command that leaves cut-off JSON now raises `RockyCommandError`** (#3349), with the exit code and the last stderr lines. A non-zero exit counts as a partial result only when stdout is one complete JSON object. For the cut-off case, `run`, `run_model`, `resume_run`, `apply`, `compile`, `test`, `ci`, `doctor`, `freshness` and `product_verify` raised `RockyOutputParseError` before. Code that catches only that class for this case must also catch `RockyCommandError`. Other methods raised `RockyPartialFailure`, a subclass of `RockyCommandError`.
+
 ## [0.36.0] — 2026-12-11
 
 For engine 1.98.0.
