@@ -7,11 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **A failed command that leaves cut-off JSON now raises `RockyCommandError`** (#3349), with the exit code and the last stderr lines. A non-zero exit counts as a partial result only when stdout is one complete JSON object. For the cut-off case, `run`, `run_model`, `resume_run`, `apply`, `compile`, `test`, `ci`, `doctor`, `freshness` and `product_verify` raised `RockyOutputParseError` before. Code that catches only that class for this case must also catch `RockyCommandError`. Other methods raised `RockyPartialFailure`, a subclass of `RockyCommandError`.
-
-## [0.37.0] — 2026-12-26
+## [0.37.0] — 2026-12-30
 
 For engine 1.99.0.
 
@@ -32,6 +28,10 @@ For engine 1.99.0.
 
 - The generated `JobStatus` and `JobListOutput` models lose `principal` and gain `from_scheduler`, `True` for a job the server's scheduler started (#3119). Use `actor` for the person who submitted a job.
 - With engine 1.99.0, `RockyClient.plan()` returns empty `classification_actions`, `mask_actions` and `retention_actions`. `rocky plan` lists those rows only where `rocky run` reconciles governance, which needs `--all` or `--models`. The method passes neither, so an empty list does not mean "not configured" (#3074).
+
+### Fixed
+
+- **A failed command that leaves cut-off JSON now raises `RockyCommandError`** (#3349), with the exit code and the last stderr lines. A non-zero exit counts as a partial result only when stdout is one complete JSON object. For the cut-off case, `run`, `run_model`, `resume_run`, `apply`, `compile`, `test`, `ci`, `doctor`, `freshness` and `product_verify` raised `RockyOutputParseError` before. Code that catches only that class for this case must also catch `RockyCommandError`. Other methods raised `RockyPartialFailure`, a subclass of `RockyCommandError`.
 
 ## [0.36.0] — 2026-12-11
 
