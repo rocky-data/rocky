@@ -22,4 +22,4 @@ A `nit` is wording, naming, style, or a missing test for behaviour nobody promis
 
 `owner_decision` is true when the change needs the owner's choice even if it is correct: a breaking change, a changed default, a stored or JSON format, a public API, security, a release, or an agent rule.
 
-The result is posted in public. Write plain, short sentences. Never use "we", "our" or "us". Never name a person. Write no links and no @ mentions. Do not describe a security weakness that exists outside this change; write only "possible security issue, reported privately is better" and the file.
+The result is posted in public, and longer text is cut off. Keep each `problem` under 600 characters, each `fix` under 300, and `owner_reason` and `not_checked` under 400. Write plain, short sentences. Never use "we", "our" or "us". Never name a person. Write no links and no @ mentions. Do not describe a security weakness that exists outside this change; write only "possible security issue, reported privately is better" and the file.

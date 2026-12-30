@@ -196,10 +196,15 @@ class Report(unittest.TestCase):
         self.assertIn("and 2 more", text)
 
     def test_length_is_bounded(self):
-        many = [finding(problem="x" * 9000, fix="y" * 9000) for _ in range(50)]
-        text = rt.report(DATA, result(many, not_checked="z" * 9000), "opus")
-        self.assertLess(len(text), 6000)
-        self.assertIn("44 more not shown", text)
+        many = [finding(problem="x" * 9000, fix="y" * 9000, severity=s) for s in ("blocking", "nit") for _ in range(50)]
+        text = rt.report(DATA, result(many, not_checked="z" * 9000, owner_decision=True, owner_reason="w" * 9000), "opus")
+        self.assertLess(len(text), 11_000)
+        self.assertIn("91 more not shown", text)
+
+    def test_text_of_the_length_the_prompt_allows_is_not_cut(self):
+        full = finding(problem="x" * 600, fix="y" * 300)
+        text = rt.report(DATA, result([full], not_checked="z" * 400, owner_decision=True, owner_reason="w" * 400), "opus")
+        self.assertNotIn("…", text)
 
     def test_artifact_keeps_only_the_verdict(self):
         raw = {"session_id": "s", "total_cost_usd": 1, **result()}
