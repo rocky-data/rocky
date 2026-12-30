@@ -121,7 +121,7 @@ pub enum DuckDbError {
     #[error("DuckDB kind switch COMMIT failed; target state is uncertain: {0}")]
     KindSwitchCommitUncertain(duckdb::Error),
 
-    /// A result column has an Arrow type the `duckdb` crate cannot read,
+    /// A row has a column of an Arrow type the `duckdb` crate cannot read,
     /// such as `TIME_NS` or an untyped `NULL` inside a list or struct. The
     /// crate would panic (`unreachable!`) on it.
     #[error(
@@ -656,21 +656,24 @@ impl DuckDbConnector {
         // Any other type the crate cannot read (`TIME_NS`, an untyped NULL
         // inside a list or struct) panics the same way, and there is no
         // value to substitute, so it is an error that names the column.
+        // With no row there is nothing to read, so a zero-row query that asks
+        // only for the column names succeeds.
         let mut null_typed = Vec::with_capacity(column_count);
+        let mut unreadable = None;
         for (i, column) in columns.iter().enumerate() {
             let data_type = stmt_ref.column_type(i);
             let is_null_typed = data_type == arrow::datatypes::DataType::Null;
-            if !is_null_typed && !crate_reads(&data_type) {
-                return Err(DuckDbError::UnreadableColumnType {
-                    column: column.clone(),
-                    data_type: data_type.to_string(),
-                });
+            if !is_null_typed && !crate_reads(&data_type) && unreadable.is_none() {
+                unreadable = Some((column.clone(), data_type.to_string()));
             }
             null_typed.push(is_null_typed);
         }
 
         let mut rows = Vec::new();
         while let Some(row) = result_rows.next()? {
+            if let Some((column, data_type)) = unreadable {
+                return Err(DuckDbError::UnreadableColumnType { column, data_type });
+            }
             let mut values = Vec::with_capacity(column_count);
             for (i, &is_null_typed) in null_typed.iter().enumerate() {
                 if is_null_typed {
@@ -1517,6 +1520,17 @@ mod tests {
         ] {
             assert_eq!(db.execute_sql(sql).unwrap().rows.len(), 1, "{sql}");
         }
+    }
+
+    /// A zero-row result has no value to read, so an unreadable type does not
+    /// refuse a query that asks only for the column names (#3356).
+    #[test]
+    fn an_unreadable_column_type_with_no_rows_returns_the_column_names() {
+        let db = DuckDbConnector::in_memory().unwrap();
+        let sql = "SELECT 1 AS id, [] AS tags, [NULL] AS xs, '12:00:00'::TIME_NS AS tn LIMIT 0";
+        let result = db.execute_sql(sql).unwrap();
+        assert_eq!(result.columns, ["id", "tags", "xs", "tn"]);
+        assert!(result.rows.is_empty());
     }
 
     /// Every type a Rocky model commonly produces is readable, so the guard

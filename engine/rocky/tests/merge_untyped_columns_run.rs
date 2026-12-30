@@ -230,3 +230,47 @@ fn a_column_name_that_cannot_be_listed_is_named_in_the_refusal() {
         );
     }
 }
+
+/// #3356: the merge reads only the names of its output columns, so a column
+/// type Rocky cannot read as a value does not refuse it.
+#[test]
+fn a_column_type_rocky_cannot_read_is_merged() {
+    const KEYED: &str =
+        "type = \"incremental\"\ntimestamp_column = \"updated_at\"\nunique_key = [\"id\"]";
+    for (strategy, filter) in [(MERGE, ""), (KEYED, " WHERE @incremental_filter")] {
+        // The column goes from one value to another between the two runs.
+        for (column, before, after) in [
+            ("[] AS extra", "[]", "[]"),
+            ("t::TIME_NS AS extra", "01:00:00", "02:00:00"),
+        ] {
+            let dir = project();
+            exec(
+                dir.path(),
+                "ALTER TABLE raw.c ADD COLUMN t VARCHAR DEFAULT '01:00:00'",
+            );
+            let sql = format!("SELECT id, status, updated_at, {column} FROM raw.c{filter}\n");
+            write_model(dir.path(), "m", "marts", strategy, "", &sql);
+            let extra = || -> String {
+                duckdb::Connection::open(dir.path().join("fixture.duckdb"))
+                    .expect("open duckdb")
+                    .query_row(
+                        "SELECT extra::VARCHAR FROM fixture.marts.m WHERE id = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("query")
+            };
+            run(dir.path());
+            assert_eq!(extra(), before, "{strategy}: {column}");
+            exec(
+                dir.path(),
+                "UPDATE raw.c SET status = 'shipped', t = '02:00:00',
+                     updated_at = TIMESTAMP '2026-01-02' WHERE id = 1;
+                 INSERT INTO raw.c VALUES (2, 'new', TIMESTAMP '2026-01-03', '01:00:00');",
+            );
+            run(dir.path());
+            assert_updated(dir.path(), "fixture.marts.m");
+            assert_eq!(extra(), after, "{strategy}: {column}");
+        }
+    }
+}
