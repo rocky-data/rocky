@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.76.0] — 2026-12-30
+
+Pairs with engine 1.99.0. The floor stays `rocky-sdk>=0.35.0`. Install 0.37.0 to read the new `approved_by`, `checks_toml` and `stored_bytes` fields.
+
 ### Fixed
 
 - When an asset group runs several filters and a later `rocky run` raises, the step now reports the materializations and checks of the filters that finished, then fails with the original error. Before, they were lost, so Dagster showed nothing for tables that were built.
