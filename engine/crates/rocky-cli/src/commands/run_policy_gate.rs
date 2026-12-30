@@ -591,8 +591,8 @@ pub(crate) async fn gate_dag<'a>(
     let nodes: Vec<_> = nodes.into_iter().collect();
     let external = super::run_dag_exec::dag_external_names(nodes.iter().copied());
     let mut groups = dag_subjects(cfg, nodes.iter().copied());
-    // A table named like a model of the config's models directory is a write of
-    // its own, gated even when a transformation group holds the name (#3213):
+    // A table named like a model in the folder of any transformation pipeline
+    // is a write of its own, gated even when a group holds the name (#3213):
     // that group may run a different model. An unknown write's label is never
     // taken for a model.
     let tables = groups.remove(&None).unwrap_or_default();
@@ -646,9 +646,10 @@ pub(crate) async fn gate_dag<'a>(
         refuse_unreadable_models(gate, cfg, config_path, state_path, dag_id, label, &external)
             .await?;
     }
-    // The names left are tables. One named like a model of the config's models
-    // directory takes that model's attributes, also when no pipeline here runs
-    // that model, so the whole directory is read, not only the glob's files.
+    // The names left are tables. One named like a model in the folder of any
+    // transformation pipeline takes that model's attributes, also when no
+    // pipeline runs that model, so each whole folder is read, not only the
+    // glob's files. One that no glob selects is also judged by name alone.
     if !tables.is_empty() {
         // A replication sub-run gates its tables after discovery, against the
         // same directory, and earlier nodes have written by then. A broken
@@ -683,8 +684,8 @@ pub(crate) async fn gate_dag<'a>(
 }
 
 /// Refuse a `--dag` run whose replication gate could not judge its targets:
-/// a rule or freeze reads model attributes and the config's models directory
-/// does not compile.
+/// a rule or freeze reads model attributes and the folder of a transformation
+/// pipeline does not compile.
 async fn refuse_unreadable_models(
     gate: &DirectRunGate,
     cfg: &RockyConfig,
@@ -1258,6 +1259,41 @@ mod loaded_files_tests {
             std::fs::create_dir_all(dir.path().join("warehouse/marts")).unwrap();
             let result = gate_the_snapshot(&config, None).await;
             assert_eq!(result.is_ok(), allowed, "{model_dir}: {result:?}");
+        }
+    }
+
+    /// A folder that does not compile refuses a snapshot run only when a rule
+    /// reads model attributes.
+    #[tokio::test]
+    async fn a_broken_folder_refuses_a_modelless_run_only_on_attributes() {
+        let allow = "\n[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                     scope = { any = true }\neffect = \"allow\"\n";
+        let bronze = deny("layer = \"bronze\"");
+        for (rules, broken, refused) in [
+            (allow, true, false),
+            (bronze.as_str(), false, false),
+            (bronze.as_str(), true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = snapshot_beside(
+                dir.path(),
+                &["warehouse/**"],
+                "warehouse",
+                "silver",
+                "allow",
+                rules,
+            );
+            if broken {
+                std::fs::write(dir.path().join("warehouse/bad.sql"), "SELECT 1\n").unwrap();
+                std::fs::write(dir.path().join("warehouse/bad.toml"), "not toml [").unwrap();
+            }
+            match gate_the_snapshot(&config, None).await {
+                Ok(()) => assert!(!refused, "broken {broken}: {rules}"),
+                Err(err) => assert!(
+                    refused && format!("{err:#}").contains("scoped by model attributes"),
+                    "broken {broken}: {err:#}"
+                ),
+            }
         }
     }
 

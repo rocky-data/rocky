@@ -1133,7 +1133,8 @@ struct TableLookup {
     /// The names the graph's models have; empty without `--dag`.
     held: BTreeSet<String>,
     places: Vec<ModelPlace>,
-    /// Also judge each table by name alone (a `--dag` apply).
+    /// Judge by name alone also a table whose model a glob selects (a `--dag`
+    /// apply).
     or_by_name: bool,
 }
 
@@ -1271,12 +1272,12 @@ fn dag_gate_groups(
             dag_tables: None,
         });
     }
-    // As in `gate_dag`, a table named like a model of the config's models
-    // directory is a write of its own, gated with that model's attributes
-    // (#3213), also when a transformation group holds the name or no pipeline
-    // runs that model. So the whole directory is read. A file there that does
-    // not compile refuses the apply only when a rule or freeze reads
-    // attributes.
+    // As in `gate_dag`, a table named like a model in the folder of any
+    // transformation pipeline is a write of its own, gated with that model's
+    // attributes (#3213, #3237), also when a transformation group holds the
+    // name or no pipeline runs that model. So each whole folder is read. A
+    // file there that does not compile refuses the apply only when a rule or
+    // freeze reads attributes.
     let table_keys: BTreeMap<String, PolicyCapability> = tables
         .into_iter()
         .map(|name| (name, PolicyCapability::Apply))
@@ -3414,7 +3415,8 @@ enum GateLedger<'a> {
 fn one_row_per_name(rows: Vec<PolicyDecisionRecord>) -> Vec<PolicyDecisionRecord> {
     let mut models: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut kept: BTreeMap<(String, bool), PolicyDecisionRecord> = BTreeMap::new();
-    // Older than the row kept for the name, and recorded for their budget.
+    // Recorded for their budget, and before the kept rows: the review queue
+    // reads the row of a name that was recorded last, whatever its timestamp.
     let (second_views, rows): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .partition(|row| row.reason.ends_with(SECOND_VIEW_REASON));
@@ -4297,20 +4299,22 @@ pub(crate) enum GateSubjects<'a> {
     /// downstream counts cover its whole models directory, not only the files
     /// the glob selects (see [`widen_downstream_counts`]).
     RunModels(&'a BTreeSet<String>),
-    /// Keys are tables a `rocky run --dag` graph writes outside its
-    /// transformation models (seeds, snapshot, load and quality writes). A
-    /// table named like a model in the config's models directory takes that
-    /// model's attributes. The graph does not run those files, so one that
-    /// does not compile refuses only when a rule or freeze reads attributes,
-    /// or always with `must_compile`.
+    /// Keys are tables written outside the transformation models: the seeds
+    /// and the snapshot, load and quality writes of a `--dag` graph, and the
+    /// writes of a snapshot, load or quality run or apply. A table named like
+    /// a model in the folder of any of the `places` takes that model's
+    /// attributes. One that no place's glob selects is also judged by name
+    /// alone, and the stricter verdict is kept. The gated command does not run
+    /// those files for the table, so one that does not compile refuses only
+    /// when a rule or freeze reads attributes, or always with `must_compile`.
     DagTables {
         external: &'a BTreeSet<String>,
         must_compile: bool,
-        /// Also judge each table by name alone and keep the stricter verdict,
-        /// so a model's attributes only add to the gate (the `--dag` apply).
+        /// Judge by name alone also a table whose model a glob selects, so a
+        /// model's attributes only add to the gate (the `--dag` apply).
         or_by_name: bool,
         /// The names the graph's models have. Such a table is judged here
-        /// only with the attributes of a same-named model of this directory,
+        /// only with the attributes of a same-named model of the `places`,
         /// never by its bare name; without one, its model's own group judged
         /// it.
         held: &'a BTreeSet<String>,
@@ -5903,9 +5907,9 @@ fn keep_strictest_view(
             if row.rule_id.is_none() || !rules.insert(row.rule_id) {
                 continue;
             }
-            // Older than the kept row: the review queue reads the newest row
-            // of a name, and the ledger key holds the timestamp.
-            // Taken from the kept row, so two second rows never share a key.
+            // The ledger key holds the timestamp: taken from the kept row, so
+            // two second rows never share a key. The caller records these rows
+            // first, because the review queue reads the last one recorded.
             row.timestamp = kept_at - chrono::TimeDelta::microseconds(rules.len() as i64 - 1);
             row.reason.push_str(SECOND_VIEW_REASON);
             looser.push(row);
@@ -13685,6 +13689,106 @@ effect = "allow"
         Ok(())
     }
 
+    /// A snapshot table that models of two pipelines are named like owes the
+    /// checks of both rules, in its own apply and in a `--dag` one.
+    #[test]
+    fn a_modelless_table_owes_the_checks_of_every_pipelines_rule() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let rule = |layer: &str, check: &str| {
+            apply_rule(
+                &format!("{{ layer = \"{layer}\" }}"),
+                "allow",
+                &format!("verify_after = [\"{check}\"]\n"),
+            )
+        };
+        let config = placed_project(
+            root,
+            &[
+                ("one", "hist", "silver"),
+                ("two", "hist", "bronze"),
+                ("one", "m_one", "other"),
+                ("two", "m_two", "other"),
+            ],
+            // A graph cannot hold two models of one name, so no glob selects
+            // `hist`.
+            &["one/m*", "two/m*"],
+            &format!(
+                "{HIST_SNAPSHOT}[policy]\nversion = 1\n{}{}",
+                rule("silver", "row_count"),
+                rule("bronze", "freshness")
+            ),
+        )?;
+        let cfg = rocky_core::config::load_rocky_config(&config)?;
+        let dialects = super::super::compile::target_dialects(Some(&cfg), &config);
+        for dag in [false, true] {
+            let run_plan = RunPlan {
+                dag,
+                pipeline: (!dag).then(|| "p".to_string()),
+                models: Vec::new(),
+                execution_layers: Vec::new(),
+                ..minimal_run_plan()
+            };
+            let plan_id = write_plan(root, PlanKind::Run, &run_plan)?;
+            let groups = super::run_plan_gate_groups(
+                &cfg,
+                &read_plan(root, &plan_id)?,
+                &run_plan,
+                root,
+                &config,
+                &root.join("models"),
+                None,
+                &dialects,
+            )?;
+            let checks = super::run_plan_verify_after(
+                cfg.policy.as_ref(),
+                PolicyPrincipal::Agent,
+                &groups,
+                &dialects,
+            );
+            assert_eq!(checks, ["freshness", "row_count"], "dag: {dag}");
+        }
+        Ok(())
+    }
+
+    /// A folder that does not compile refuses a snapshot apply only when a
+    /// rule reads model attributes.
+    #[tokio::test]
+    async fn a_broken_folder_refuses_a_modelless_apply_only_on_attributes() -> anyhow::Result<()> {
+        for (scope, effect, broken, refused) in [
+            ("{ any = true }", "allow", true, false),
+            ("{ layer = \"bronze\" }", "deny", false, false),
+            ("{ layer = \"bronze\" }", "deny", true, true),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let config = placed_project(
+                dir.path(),
+                &[("warehouse", "hist", "silver")],
+                &["warehouse/**"],
+                &format!(
+                    "{HIST_SNAPSHOT}[policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n{}",
+                    apply_rule(scope, effect, "")
+                ),
+            )?;
+            if broken {
+                std::fs::write(dir.path().join("warehouse/bad.sql"), "SELECT 1\n")?;
+                std::fs::write(dir.path().join("warehouse/bad.toml"), "not toml [")?;
+            }
+            let err = apply_hist_snapshot(dir.path(), &config, None).await?;
+            assert_eq!(
+                err.contains("scoped by model attributes"),
+                refused,
+                "{scope}, broken {broken}: {err}"
+            );
+            assert_eq!(
+                err.contains("policy DENIES"),
+                refused,
+                "{scope}, broken {broken}: {err}"
+            );
+        }
+        Ok(())
+    }
+
     /// With no `[policy]`, a pipeline the apply does not run cannot refuse it.
     #[tokio::test]
     async fn no_policy_reads_no_other_pipelines_models() -> anyhow::Result<()> {
@@ -13703,8 +13807,8 @@ effect = "allow"
         Ok(())
     }
 
-    /// A `--dag` apply takes a table's attributes from every pipeline, owes the
-    /// checks of both rules, and keeps a ledger row for each.
+    /// A `--dag` apply takes a table's attributes from every pipeline, and
+    /// keeps a ledger row for each rule that matched.
     #[tokio::test]
     async fn a_dag_apply_table_reads_every_transformation_pipeline() -> anyhow::Result<()> {
         for tagged in ["silver", "gold"] {
@@ -15152,6 +15256,16 @@ mode = "tag"
                 row(Deny, &[], true)
             ]),
             [(RequireReview, orders.clone(), false), (Deny, orders, true)]
+        );
+        // The row of another view goes first, also when it is newer than the
+        // kept one: the review queue reads the row recorded last.
+        let first = row(RequireReview, &[], false);
+        let mut second = row(Allow, &[], false);
+        second.timestamp = first.timestamp + chrono::TimeDelta::seconds(1);
+        second.reason = super::SECOND_VIEW_REASON.to_string();
+        assert_eq!(
+            kept(vec![first, second]),
+            [(Allow, vec![], false), (RequireReview, vec![], false)]
         );
     }
 
