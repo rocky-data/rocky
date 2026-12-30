@@ -13,6 +13,7 @@
 
 use std::path::Path;
 
+#[cfg(feature = "duckdb")]
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
@@ -1065,6 +1066,7 @@ async fn ensure_namespace(
 /// in-run upstreams (never substituting a table's current contents).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplayEngineKind {
+    #[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
     LocalDuckDb,
     LiveWarehouse,
 }
