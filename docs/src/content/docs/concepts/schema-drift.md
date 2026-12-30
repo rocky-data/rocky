@@ -41,7 +41,7 @@ Rocky runs the check inside each table's copy, whenever the target already exist
 
 Two cases bypass the check:
 
-- **`prune_unchanged` is on and the source has not changed.** This opt-in optimization skips the whole table (copy, drift check and data checks) when the source reports the same change-marker as the last successful copy. A table you expect pruned may still copy: the adapter may offer no change-marker, `--no-prune` turns it off for the run, and an `incremental` table is never pruned until it has a recorded watermark.
+- **`prune_unchanged` is on and the source has not changed.** This opt-in optimization skips the whole table (copy, drift check and data checks) when the source reports the same change-marker as the last successful copy. A table you expect pruned may still copy: the adapter may offer no change-marker, `--no-prune` turns it off for the run, and an `incremental` table is never pruned until it has a recorded watermark. A table whose target is missing is copied too, so a dropped target comes back on the next run. If Rocky cannot confirm that the target exists, it does not prune the table.
 - **`DESCRIBE TABLE` fails.** Rocky swallows the error. It treats an unreadable target as absent and rebuilds it with a full refresh. An unreadable source produces no drift result, so the copy proceeds unchecked.
 
 ## Graduated Evolution
