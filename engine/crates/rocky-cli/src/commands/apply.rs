@@ -13807,8 +13807,32 @@ effect = "allow"
         Ok(())
     }
 
-    /// A `--dag` apply takes a table's attributes from every pipeline, and
-    /// keeps a ledger row for each rule that matched.
+    /// With a `[policy]`, a `models` path outside the project refuses, whichever
+    /// pipeline has it and whatever the rules read.
+    #[tokio::test]
+    async fn a_policy_refuses_any_pipelines_models_outside_the_project() -> anyhow::Result<()> {
+        for globs in [["one/**", "../outside/**"], ["../outside/**", "one/**"]] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().join("project");
+            std::fs::create_dir_all(dir.path().join("outside"))?;
+            let config = placed_project(
+                &root,
+                &[("one", "orders", "silver")],
+                &globs,
+                &format!(
+                    "{HIST_SNAPSHOT}[policy]\nversion = 1\n{}",
+                    apply_rule("{ any = true }", "allow", "")
+                ),
+            )?;
+            let err = apply_hist_snapshot(&root, &config, None).await?;
+            assert!(err.contains("outside the project"), "{globs:?}: {err}");
+            assert!(!judge_target(&config, "orders")?.0, "{globs:?}");
+        }
+        Ok(())
+    }
+
+    /// A `--dag` apply takes a table's attributes from every pipeline. A table
+    /// whose name no graph model holds keeps a ledger row for each rule.
     #[tokio::test]
     async fn a_dag_apply_table_reads_every_transformation_pipeline() -> anyhow::Result<()> {
         for tagged in ["silver", "gold"] {
