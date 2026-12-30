@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.55.0] — 2026-12-30
+
 ### Added
 
 - Drafting a contract from the Rocky AI actions also opens the matching data checks, with their notes, in a second editor (#3215). An older engine returns no checks, and only the contract opens.
@@ -15,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The lineage canvas follows `@xyflow/react` 13. Its re-fit when you switch to the Lineage tab keeps its margin: the padding is now `"8%"`, because v13 reads a bare number as pixels.
+- The bundled schema that checks `rocky.toml` in the editor matches engine 1.99.0. It now knows the DuckLake and Iceberg REST catalog keys, the `run` policy capability, `[run] tests_on_run` and `[fulfill] strict_dialect`, and it shows the current defaults.
 - The generated TypeScript types `JobStatus` and `JobListOutput` lose `principal` and gain `from_scheduler`, `true` for a job the server's scheduler started (#3119).
 
 ## [1.54.0] — 2026-11-10

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.99.0] — 2026-12-30
+
 ### Added
 
 - **history:** `rocky history --model <name>` now shows the size of the model's table after each run (#3289). The table output has a `STORED BYTES` column, where an estimate is marked `(est)` and an unknown size is `-`. In JSON, and in `GET /api/v1/models/{name}/history`, each entry gains `run_id`, `finished_at`, `target`, `stored_bytes` and `stored_bytes_basis`. An unknown size or table is an absent key, never `0`. The sizes are the ones `rocky cost` already reads, so runs recorded before this release show them too.
