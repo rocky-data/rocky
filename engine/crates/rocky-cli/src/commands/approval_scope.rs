@@ -275,6 +275,9 @@ pub(crate) struct ScopeIdentities<'a> {
 /// A `--dag` plan hashes each pipeline's unit the same way, then hashes the
 /// pipeline-keyed list. A model added to, removed from, changed in, or moved
 /// between any pipeline's set moves the result.
+/// Each unit's hash carries the config identities, even for a unit with no
+/// model. A project with no transformation pipeline has no unit, so its
+/// identities are hashed directly.
 ///
 /// `Ok(None)` when a model config does not serialize (the caller refuses).
 /// `Err` when a surrogate-key spec is malformed (#1730).
@@ -326,6 +329,12 @@ pub(crate) fn scope_fingerprint(
         hasher.update(b"\x00");
         hasher.update(fingerprint.as_bytes());
         hasher.update(b"\x00");
+    }
+    if compiled.is_empty() {
+        // No transformation pipeline, so no unit hash carries the config.
+        for identity in [ids.config, ids.governance, ids.exec_control] {
+            hasher.update(blake3::hash(identity.as_bytes()).as_bytes());
+        }
     }
     if let Some(seeds_dir) = &scope.seeds_dir {
         hash_seeds(&mut hasher, seeds_dir)?;
