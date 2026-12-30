@@ -28,7 +28,7 @@ REPO = "rocky-data/rocky"
 OWNER_ID = 15011339  # the maintainer's account: only its pull requests and issues are read
 BOT_ID = 41898282  # github-actions[bot]
 TITLE = "**Automatic review, trial: "  # the start of every comment this posts
-DAILY_LIMIT = 8  # the timer stops at this many reviews in 24 hours; those started by hand count too
+DAILY_LIMIT = 8  # no run starts by itself after this many reviews in 24 hours; those started by hand count too
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 SAFE_PATH_RE = re.compile(r"[\w./+-]+", re.A)  # the only paths printed as they are
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
@@ -319,7 +319,7 @@ def report(data, result, model):
         # The path is taken from the diff, never from the model.
         path = finding["file"] if finding["file"] in data["paths"] and SAFE_PATH_RE.fullmatch(finding["file"]) else None
         where = f"`{path}:{int(finding['line'])}`" if path else "(place not in the diff)"
-        line = f"- {where}: {plain(finding['problem'], 400)} Fix: {plain(finding['fix'], 250)}"
+        line = f"- {where}: {plain(finding['problem'], 700)} Fix: {plain(finding['fix'], 350)}"
         (blocking if finding["severity"] == "blocking" else nits).append(line)
     word = "BLOCK" if blocking else "CLEAN with nits" if nits else "CLEAN"
     out = [
@@ -339,9 +339,9 @@ def report(data, result, model):
         more = f"; and {len(data['left_out']) - 5} more" if len(data["left_out"]) > 5 else ""
         out += ["", f"Not shown in full to the reviewer: {names}{more}."]
     if verdict["owner_decision"]:
-        out += ["", f"Needs the maintainer's decision: {plain(verdict['owner_reason'], 250)}"]
+        out += ["", f"Needs the maintainer's decision: {plain(verdict['owner_reason'], 500)}"]
     if verdict["not_checked"].strip():
-        out += ["", f"Not checked: {plain(verdict['not_checked'], 300)}"]
+        out += ["", f"Not checked: {plain(verdict['not_checked'], 500)}"]
     return "\n".join(out) + "\n"
 
 

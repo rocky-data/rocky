@@ -1,10 +1,12 @@
 name: red-team-trial
 
-# A trial of an automatic review on one pull request, started by hand or by a
-# timer. The timer takes one open engine pull request by the maintainer, reviews
-# each change once and updates one comment. `DAILY_LIMIT` in red_team.py caps it.
-# To stop it: `gh workflow disable red-team-trial.yml`. It is
-# advice: it is not a required check, and no rule or script counts it as a
+# A trial of an automatic review on one pull request, started by hand, by a
+# push to `main` or by a timer. A run that nobody started by hand takes one open
+# engine pull request by the maintainer, reviews each change once and updates one
+# comment. `DAILY_LIMIT` in red_team.py caps it.
+# To stop it: `gh workflow disable red-team-trial.yml`.
+#
+# It is advice: it is not a required check, and no rule or script counts it as a
 # review.
 #
 # It runs the version on `main` and never checks out the pull request. The diff
@@ -14,6 +16,9 @@ name: red-team-trial
 # See .github/SECURITY_ENVIRONMENTS.md, `red-team-review`.
 
 on:
+  push:
+    branches: [main]
+  # GitHub often starts a timer hours late or skips it, so this is only the second trigger.
   schedule:
     - cron: '13,43 0-23 * * 0-6'
   workflow_dispatch:
@@ -68,7 +73,7 @@ jobs:
 
       - name: Pick the next change
         id: pick
-        if: github.event_name == 'schedule'
+        if: github.event_name != 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -207,7 +212,7 @@ jobs:
           cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment on the pull request
-        if: github.event_name == 'schedule' || inputs.comment
+        if: github.event_name != 'workflow_dispatch' || inputs.comment
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ needs.collect.outputs.pr }}

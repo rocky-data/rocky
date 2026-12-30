@@ -29,11 +29,11 @@ Adding the `ai-review` label starts a credential-free context job. The credentia
 - Add `CLAUDE_CODE_OAUTH_TOKEN` as an environment secret. Do not define it for the repository or the organization.
 - Restrict deployment branches to `main` only. Do not allow tags or arbitrary branches.
 - Disable administrator bypass.
-- No reviewer is needed. The workflow starts by hand or by a timer and publishes nothing except a comment.
+- No reviewer is needed. The workflow starts by hand, by a push to `main` or by a timer, and publishes nothing except a comment.
 
 Create the environment before the first run: GitHub creates a missing one with no protection.
 
-`.github/workflows/red-team-trial.yml` reads one pull request by the maintainer as text and never checks it out. The job with the token has a read-only GitHub token, and the model gets no tools. A separate job posts the result. The timer takes only open pull requests by the maintainer from branches of this repository, with a daily limit.
+`.github/workflows/red-team-trial.yml` reads one pull request by the maintainer as text and never checks it out. The job with the token has a read-only GitHub token, and the model gets no tools. A separate job posts the result. A run that nobody started by hand takes only open pull requests by the maintainer from branches of this repository, with a daily limit.
 
 After setup, remove any repository or organization copy of `ANTHROPIC_API_KEY`. Then verify both environments' deployment history and protection rules in the GitHub settings UI.
 
