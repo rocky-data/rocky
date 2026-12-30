@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - When an asset group runs several filters and a later `rocky run` raises, the step now reports the materializations and checks of the filters that finished, then fails with the original error. Before, they were lost, so Dagster showed nothing for tables that were built.
 - With `satisfy_empty_outputs`, a run that stopped early (a raised error or a quota breach) no longer stamps a zero-row materialization for tables it never reached. Only tables the engine reported as pruned get one.
+- The `RockyComponent` state write now fails when `rocky compile` or `rocky optimize` prints JSON that does not match the schema, which usually means the `rocky` binary and `dagster-rocky` versions do not match. Before, the mismatch was only logged as a warning, and the checks and freshness built from that output disappeared. A missing binary, a timeout, a failed command with no JSON, and output that is not valid JSON still log a warning and leave the slot out. With `discover_on_missing_state` and without `strict_build`, a failed first state write is logged and the code server loads no assets, so set `strict_build` to fail the load instead.
 
 ## [1.75.0] — 2026-12-01
 

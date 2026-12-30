@@ -22,6 +22,7 @@ from dagster_rocky.component import (
     _warn_discover_signals,
     _warn_if_dag_schema_newer,
 )
+from dagster_rocky.resource import RockyResource
 from dagster_rocky.translator import RockyDagsterTranslator
 from dagster_rocky.types import (
     CompileResult,
@@ -714,6 +715,187 @@ def test_write_state_optimize_slot_propagates_validation_error(
 
     assert excinfo.value.metadata is not None
     assert excinfo.value.metadata["command"].text == "optimize"
+
+
+# The tests below drive the slots through the real ``RockyResource`` and a
+# stand-in binary, so the exception chain is the one the SDK and the resource
+# build, not a hand-made ``__cause__``.
+
+_GOOD_COMPILE = json.dumps(
+    {
+        "version": "0.0.0",
+        "command": "compile",
+        "models": 0,
+        "execution_layers": 0,
+        "diagnostics": [],
+        "has_errors": False,
+    }
+)
+_WRONG_SHAPE = {
+    "compile": json.dumps({**json.loads(_GOOD_COMPILE), "models": "not a number"}),
+    "optimize": json.dumps(
+        {
+            "version": "0.0.0",
+            "command": "optimize",
+            "recommendations": "not a list",
+            "total_models_analyzed": 0,
+        }
+    ),
+}
+
+
+def _component_with_fake_rocky(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    command: str,
+    *,
+    stdout: str = "",
+    exit_code: int = 0,
+    sleep_seconds: int = 0,
+    timeout_seconds: int = 30,
+) -> RockyComponent:
+    """A component on a real resource whose binary answers ``command`` as told.
+
+    ``discover`` and the other slot answer with valid output, so only
+    ``command`` decides the outcome of the state write.
+    """
+    good = {
+        "discover": json.dumps(_discover_payload()),
+        "compile": _GOOD_COMPILE,
+        "optimize": json.dumps(
+            {
+                "version": "0.0.0",
+                "command": "optimize",
+                "recommendations": [],
+                "total_models_analyzed": 0,
+            }
+        ),
+    }
+    answers = {name: (text, 0, 0) for name, text in good.items()}
+    answers[command] = (stdout, exit_code, sleep_seconds)
+    cases = []
+    for name, (text, code, sleep) in answers.items():
+        out = tmp_path / f"{name}.out"
+        out.write_text(text)
+        cases.append(f"    {name}) sleep {sleep}; cat '{out}'; exit {code};;")
+    binary = tmp_path / "rocky"
+    binary.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "rocky 999.0.0"; exit 0; fi\n'
+        'for arg in "$@"; do\n  case "$arg" in\n' + "\n".join(cases) + "\n  esac\ndone\n"
+        "exit 64\n"
+    )
+    binary.chmod(0o755)
+
+    models_dir = _existing_models_dir(tmp_path)
+    resource = RockyResource(
+        binary_path=str(binary),
+        config_path=str(tmp_path / "rocky.toml"),
+        models_dir=models_dir,
+        timeout_seconds=timeout_seconds,
+    )
+    monkeypatch.setattr(RockyComponent, "_get_rocky_resource", lambda self: resource)
+    return RockyComponent(
+        config_path=str(tmp_path / "rocky.toml"),
+        models_dir=models_dir,
+        surface_optimize_metadata=True,
+    )
+
+
+def _assert_slot_omitted(component: RockyComponent, state_path: Path, command: str) -> None:
+    component.write_state_to_path(state_path)  # must not raise
+    state = json.loads(state_path.read_text())
+    other = {"compile": "optimize", "optimize": "compile"}[command]
+    assert state["discover"]["command"] == "discover"
+    assert command not in state
+    assert other in state  # the stand-in binary answered, so the gap is ``command``'s own
+
+
+@pytest.mark.parametrize(
+    ("command", "exit_code"),
+    # The SDK parses the JSON that a failed ``rocky compile`` prints.
+    [("compile", 0), ("compile", 1), ("optimize", 0)],
+)
+def test_write_state_wrong_shape_fails_through_real_resource(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str, exit_code: int
+):
+    component = _component_with_fake_rocky(
+        monkeypatch, tmp_path, command, stdout=_WRONG_SHAPE[command], exit_code=exit_code
+    )
+    state_path = tmp_path / "state"
+
+    with pytest.raises(dg.Failure) as excinfo:
+        component.write_state_to_path(state_path)
+
+    assert (excinfo.value.description or "").startswith(
+        f"rocky {command} output failed schema validation"
+    )
+    assert not state_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("command", "stdout", "exit_code"),
+    [
+        # ``optimize`` refuses every non-zero exit before it parses.
+        ("optimize", _WRONG_SHAPE["optimize"], 1),
+        *(
+            (command, stdout, exit_code)
+            for command in ("compile", "optimize")
+            for stdout, exit_code in [
+                ("", 3),
+                ("hello", 0),
+                ("hello", 2),
+                ('{"version": "0.0', 0),
+                ('{"version": "0.0', 2),
+            ]
+        ),
+    ],
+)
+def test_write_state_other_failures_stay_best_effort_through_real_resource(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    command: str,
+    stdout: str,
+    exit_code: int,
+):
+    component = _component_with_fake_rocky(
+        monkeypatch, tmp_path, command, stdout=stdout, exit_code=exit_code
+    )
+
+    _assert_slot_omitted(component, tmp_path / "state", command)
+    assert f"rocky {command} failed during state write" in caplog.text
+
+
+@pytest.mark.parametrize("command", ["compile", "optimize"])
+def test_write_state_timeout_stays_best_effort_through_real_resource(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    command: str,
+):
+    component = _component_with_fake_rocky(
+        monkeypatch, tmp_path, command, sleep_seconds=30, timeout_seconds=2
+    )
+
+    _assert_slot_omitted(component, tmp_path / "state", command)
+    assert f"rocky {command} failed during state write" in caplog.text
+
+
+def test_write_state_missing_binary_stays_best_effort_through_real_resource(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    component = _component_with_fake_rocky(monkeypatch, tmp_path, "compile")
+    (tmp_path / "rocky").unlink()
+    state_path = tmp_path / "state"
+
+    component.write_state_to_path(state_path)  # must not raise
+
+    state = json.loads(state_path.read_text())
+    assert "compile" not in state
+    assert "optimize" not in state
+    assert "rocky compile failed during state write" in caplog.text
+    assert "rocky optimize failed during state write" in caplog.text
 
 
 def test_write_state_optimize_skipped_when_no_models_dir(
