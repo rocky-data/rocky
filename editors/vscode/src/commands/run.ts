@@ -14,6 +14,7 @@ import { resolveProjectRoot } from "../config";
 import { recordPlanCost } from "../planCostStore";
 import {
   PLAN_BASE_REF,
+  PLAN_SCOPE_NOTE,
   planVerdict,
   planVerdictHeadline,
   renderPlanVerdict,
@@ -93,7 +94,7 @@ export async function plan(): Promise<void> {
       verdict.kind === "checked" && verdict.verdict.findings.length > 0;
     if (statements.length === 0 && !hasFindings) {
       vscode.window.showInformationMessage(
-        `Rocky plan: no statements. ${planVerdictHeadline(verdict)}`,
+        `Rocky plan: no statements. ${planVerdictHeadline(verdict)} ${PLAN_SCOPE_NOTE}`,
       );
       return;
     }

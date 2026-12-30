@@ -57,6 +57,9 @@ Each subproject's native tool (`cargo`, `uv`, `npm`) also works directly from in
 ### "Change Databricks / Snowflake / Fivetran integration behavior"
 → Use the engine-local `databricks`, `fivetran`, or `rocky` skill when the active agent client exposes it. If it is not available, start with `engine/AGENTS.md` and the referenced adapter source and API documentation.
 
+### "Is this change done?" (fix, guard, test, or a corrected claim)
+→ **`rocky-prove-change`** skill. How to show that a test catches the bug, that a clean check really ran, and that a guard covers every path.
+
 ### "Something Dagster-specific"
 → Also use an up-to-date Dagster specialist skill when one is available in the active agent client. The integration at `integrations/dagster/` leans on Dagster's current component/pipes/asset model, which evolves quickly.
 
