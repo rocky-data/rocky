@@ -11,6 +11,10 @@ name: sdk-release
 # draft (the scripts/release.sh path) and refuses a release that is already
 # published: nothing here may attach to, or re-publish, a live release.
 #
+# `build` runs the package's build code with a read-only token. `publish-pypi`
+# holds the OIDC and write permissions, so it runs no package code: no checkout,
+# no install, only the files that `build` made.
+#
 # Ordering note: rocky-sdk must publish BEFORE any dagster-rocky release that
 # raises its `rocky-sdk>=…` floor — dagster-rocky's published wheel resolves the
 # SDK from PyPI, not the monorepo path source.
@@ -20,11 +24,7 @@ on:
     tags: ["sdk-v*"]
 
 permissions:
-  contents: write
-
-defaults:
-  run:
-    working-directory: sdk/python
+  contents: read
 
 jobs:
   # Create the GitHub Release if it doesn't already exist (supports both
@@ -33,6 +33,8 @@ jobs:
   ensure-release:
     name: Ensure GitHub Release exists
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,41 +64,93 @@ jobs:
               --title "$TAG"
           fi
 
-  publish-pypi:
-    name: Publish to PyPI
+  build:
+    name: Build wheel and sdist
     needs: ensure-release
     runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      id-token: write
-      contents: write
+    outputs:
+      sha256: ${{ steps.checksums.outputs.sha256 }}
+    defaults:
+      run:
+        working-directory: sdk/python
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv build
+
+      # Fails when the tag and the package version differ, because the file
+      # names then do not exist.
+      - name: Record the checksums
+        id: checksums
+        run: |
+          base="rocky_sdk-${GITHUB_REF_NAME#sdk-v}"
+          cd dist
+          {
+            echo "sha256<<END_OF_SUMS"
+            sha256sum "$base-py3-none-any.whl" "$base.tar.gz"
+            echo "END_OF_SUMS"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: |
+            sdk/python/dist/*.whl
+            sdk/python/dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true # a re-run of this job replaces its earlier files
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      # The names come from the tag, never from the build. Any other file in
+      # `dist` stops the run, because the publish action uploads the whole
+      # folder.
+      - name: Check the files against the build
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          base="rocky_sdk-${GITHUB_REF_NAME#sdk-v}"
+          expected="$(printf '%s\n' "$base-py3-none-any.whl" "$base.tar.gz" | LC_ALL=C sort)"
+          found="$(find dist -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
+          if [ "$found" != "$expected" ]; then
+            echo "::error::dist does not hold exactly the wheel and sdist of $GITHUB_REF_NAME"
+            exit 1
+          fi
+          cd dist
+          for file in "$base-py3-none-any.whl" "$base.tar.gz"; do
+            sum="$(sha256sum "$file" | cut -d' ' -f1)"
+            if [ ! -f "$file" ] || [ -L "$file" ] || ! grep -Fxq "$sum  $file" <<< "$SHA256"; then
+              echo "::error::$file does not match the build"
+              exit 1
+            fi
+          done
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
-          packages-dir: sdk/python/dist/
+          packages-dir: dist/
 
       - name: Attach wheel and sdist to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Guard the glob so an empty dist/ (uv build silently produced no
-          # artifacts) doesn't send the literal string `dist/*` to the
-          # upload command.
-          shopt -s nullglob
-          artifacts=( dist/* )
-          shopt -u nullglob
-          if (( ${#artifacts[@]} == 0 )); then
-            echo "ERROR: no artifacts found under dist/" >&2
-            ls -la dist/ || true
-            exit 1
-          fi
-          gh release upload "${GITHUB_REF_NAME}" "${artifacts[@]}" \
+          # The checked wheel and sdist, plus the `.publish.attestation` file
+          # that the publish step wrote for each.
+          gh release upload "${GITHUB_REF_NAME}" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
 

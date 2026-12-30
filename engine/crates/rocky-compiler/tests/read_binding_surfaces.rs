@@ -2528,3 +2528,45 @@ fn a_star_over_a_using_key_of_two_types_claims_none() {
         [("n".to_string(), RockyType::Int64)]
     );
 }
+
+/// The `(type, nullable)` of `reader`'s one column over `raw.a (n BIGINT NOT
+/// NULL)` and `raw.b (n INTEGER NOT NULL)`.
+fn two_type_key_column(sql: &str, dialect: OperandDialect) -> (RockyType, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "reader", "reader", sql, "");
+    let not_null = |data_type| TypedColumn {
+        name: "n".to_string(),
+        data_type,
+        nullable: false,
+    };
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([
+            ("raw.a".to_string(), vec![not_null(RockyType::Int64)]),
+            ("raw.b".to_string(), vec![not_null(RockyType::Int32)]),
+        ]),
+        target_dialects: TargetDialects::uniform(Some(dialect).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let columns = &result.type_check.typed_models["reader"];
+    assert_eq!(columns.len(), 1, "{sql}: {columns:?}");
+    (columns[0].data_type.clone(), columns[0].nullable)
+}
+
+/// A `COALESCE` over a `USING` key of two types is still non-null, though
+/// the key has no one type. A `*` claims no type (#3335).
+#[test]
+fn a_coalesce_over_a_using_key_of_two_types_is_not_null() {
+    let from = "FROM raw.a AS a FULL OUTER JOIN raw.b AS b USING (n)";
+    for dialect in [OperandDialect::DuckDb, OperandDialect::Snowflake] {
+        for select in ["COALESCE(n, 0) AS n", "IFNULL(n, 0) AS n"] {
+            let (_, nullable) = two_type_key_column(&format!("SELECT {select} {from}"), dialect);
+            assert!(!nullable, "{select}");
+        }
+        assert_eq!(
+            two_type_key_column(&format!("SELECT * {from}"), dialect).0,
+            RockyType::Unknown
+        );
+    }
+}
