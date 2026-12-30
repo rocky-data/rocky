@@ -124,8 +124,9 @@ case "$mode" in
     text | issue)
         body="${PR_BODY:-}"
         if [[ "$mode" == "issue" ]]; then
-            body="${body//$'\r'/}"
-            body="${body%"${body##*[![:space:]]}"}"
+            # `$(...)` drops trailing newlines in one pass. A glob trim of all
+            # white space takes minutes on a body that ends in 65k spaces.
+            body="$(printf '%s' "$body" | tr -d '\r')"
             body="${body%"$ISSUE_FOOTER"}"
         fi
         check "the title" "${PR_TITLE:-}"
