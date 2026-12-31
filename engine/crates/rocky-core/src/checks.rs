@@ -210,7 +210,7 @@ pub fn generate_null_rate_sql(
             let _ = write!(
                 sql,
                 "SELECT '{col}' AS col, \
-                 SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) AS nulls, \
+                 SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) AS null_count, \
                  COUNT(*) AS sampled \
                  FROM {ref_str}"
             );
@@ -218,7 +218,7 @@ pub fn generate_null_rate_sql(
             let _ = write!(
                 sql,
                 "SELECT '{col}' AS col, \
-                 SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) AS nulls, \
+                 SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) AS null_count, \
                  COUNT(*) AS sampled \
                  FROM (SELECT {quoted} FROM {ref_str} {sample_clause}) t"
             );
@@ -1082,6 +1082,9 @@ mod tests {
         assert!(sql.contains("'email' AS col"));
         assert!(sql.contains("'customer_id' AS col"));
         assert!(sql.contains("UNION ALL"));
+        // BigQuery reserves `nulls`, so the count takes another name.
+        assert_eq!(sql.matches(" AS null_count").count(), 2);
+        assert!(!sql.contains(" AS nulls"));
     }
 
     #[test]

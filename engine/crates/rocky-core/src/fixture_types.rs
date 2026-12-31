@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 use chrono::{NaiveDate, NaiveDateTime};
 use serde_json::Value as JsonValue;
 
-use crate::traits::SqlDialect;
+use crate::traits::{SqlDialect, quote_if_plain};
 use crate::unit_test::{TestFixture, fixture_to_sql, json_to_sql_literal};
 
 /// A target warehouse that has a fixture type table.
@@ -426,7 +426,7 @@ pub fn typed_fixture_to_sql(
         }
         let defs: Vec<String> = types
             .iter()
-            .map(|(c, t)| format!("{c} {}", t.duckdb_sql()))
+            .map(|(c, t)| format!("{} {}", quote_if_plain(dialect, c), t.duckdb_sql()))
             .collect();
         return Ok(Some(format!(
             "CREATE OR REPLACE TABLE {ref_name} ({})",
@@ -445,7 +445,7 @@ pub fn typed_fixture_to_sql(
                     .map_err(|e| format!("row {i}, column '{column}': {e}"))?,
                 None => json_to_sql_literal(value, dialect),
             };
-            exprs.push(format!("{literal} AS {column}"));
+            exprs.push(format!("{literal} AS {}", quote_if_plain(dialect, column)));
         }
         selects.push(format!("SELECT {}", exprs.join(", ")));
     }
@@ -607,7 +607,7 @@ mod tests {
         let f = fixture(Vec::new(), &[("id", "INT"), ("name", "STRING")]);
         assert_eq!(
             build(&f).unwrap().unwrap(),
-            "CREATE OR REPLACE TABLE t (id DECIMAL(38,0), name VARCHAR)"
+            "CREATE OR REPLACE TABLE t (\"id\" DECIMAL(38,0), \"name\" VARCHAR)"
         );
     }
 
@@ -624,7 +624,7 @@ mod tests {
         let f = fixture(vec![json!({"a": 1, "b": 2})], &[("a", "INT")]);
         assert_eq!(
             build(&f).unwrap().unwrap(),
-            "CREATE OR REPLACE TABLE t AS\nSELECT CAST('1' AS DECIMAL(38,0)) AS a, 2 AS b"
+            "CREATE OR REPLACE TABLE t AS\nSELECT CAST('1' AS DECIMAL(38,0)) AS \"a\", 2 AS \"b\""
         );
     }
 
