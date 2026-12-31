@@ -2616,6 +2616,13 @@ mod tests {
         assert_eq!(run.passed(), 1, "{:?}", run.results);
     }
 
+    #[test]
+    fn the_expected_table_quotes_its_column_names() {
+        let rows = [serde_json::json!({ "order": 1 })];
+        let sql = expected_table_sql(&rows, &["order".to_string()], &HashMap::new()).unwrap();
+        assert!(sql.contains("1 AS \"order\""), "{sql}");
+    }
+
     /// #3202: a column named with a reserved word works in the fixture, the
     /// expected rows, and both comparisons.
     #[test]
