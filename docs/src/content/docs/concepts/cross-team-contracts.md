@@ -81,6 +81,8 @@ A consumer that selects columns by name is unaffected by changes to columns it d
 
 Rocky treats a type change as safe only when every value of the old type is a value of the new type, unchanged. A safe change raises `W031`. Every other change raises `E031`.
 
+Rocky compares its own types, not the warehouse's. A change that both sides read as one Rocky type is not reported. Examples are `VARCHAR(10)` to `VARCHAR(5)`, which are both `String`, and `INT` to `SMALLINT`, which are both `Int32`.
+
 These are all the safe changes:
 
 | Old type | New type |

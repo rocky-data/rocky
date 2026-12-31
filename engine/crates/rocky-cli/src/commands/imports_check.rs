@@ -471,10 +471,15 @@ fn undetermined_on_one_side(old: &RockyType, new: &RockyType) -> bool {
             undetermined_on_one_side(old_key, new_key)
                 || undetermined_on_one_side(old_value, new_value)
         }
-        (RockyType::Struct(old), RockyType::Struct(new)) => old
-            .iter()
-            .zip(new)
-            .any(|(old, new)| undetermined_on_one_side(&old.data_type, &new.data_type)),
+        // Fields are paired only when both sides list the same names in the
+        // same order. Otherwise the fields themselves are the change.
+        (RockyType::Struct(old), RockyType::Struct(new)) => {
+            old.iter().map(|f| &f.name).eq(new.iter().map(|f| &f.name))
+                && old
+                    .iter()
+                    .zip(new)
+                    .any(|(old, new)| undetermined_on_one_side(&old.data_type, &new.data_type))
+        }
         _ => false,
     }
 }
@@ -870,17 +875,19 @@ mod tests {
         use RockyType::*;
         let array = |inner| Array(Box::new(inner));
         let map = |key, value| Map(Box::new(key), Box::new(value));
-        let structure = |a, b| {
+        let fields = |fields: &[(&str, RockyType)]| {
             Struct(
-                [("a", a), ("b", b)]
+                fields
+                    .iter()
                     .map(|(name, data_type)| rocky_ir::StructField {
-                        name: name.to_string(),
-                        data_type,
+                        name: (*name).to_string(),
+                        data_type: data_type.clone(),
                         nullable: true,
                     })
-                    .to_vec(),
+                    .collect(),
             )
         };
+        let structure = |a, b| fields(&[("a", a), ("b", b)]);
         for (old, new, undetermined) in [
             (Unknown, Int64, true),
             (Int64, Unknown, true),
@@ -890,6 +897,13 @@ mod tests {
             (DecimalUnsized { scale: Some(2) }, Int64, false),
             (structure(Unknown, Int64), structure(Unknown, Int32), false),
             (array(Unknown), Int64, false),
+            // A dropped or moved field is the change, not the `?` beside it.
+            (structure(Unknown, Int64), fields(&[("b", Int64)]), false),
+            (
+                structure(Unknown, Int64),
+                fields(&[("b", Int64), ("a", Unknown)]),
+                false,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let config = fixture(
