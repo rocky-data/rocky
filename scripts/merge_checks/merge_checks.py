@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Compute the two merge checks of a pull request: `Review verdict` and `Held for the maintainer`.
+"""Compute the two merge checks of open pull requests: `Review verdict` and `Held for the maintainer`.
 
-    merge_checks.py pick                                        reads only; prints prs=[...], those to evaluate (EVENT_PR: only that one)
-    merge_checks.py evaluate --pr N                             dry run: reads only, prints both results
-    merge_checks.py evaluate --pr N --mode report --write       writes both check runs, always `neutral`
-    merge_checks.py evaluate --pr N --mode enforce --write      writes both check runs with real conclusions
+    merge_checks.py [--pr N]                dry run: reads only, prints the results of one pull request or of all open ones
+    merge_checks.py [--pr N] --write        also writes the check runs, always `neutral`
 
 `decide()` holds the whole table of results. Every gap in the facts is a reason to hold.
 Nothing from the pull request is checked out, built or run: its git objects are only compared.
@@ -12,12 +10,14 @@ Titles, bodies, comments and branch names never reach the output. It holds numbe
 safe characters, and the fixed words of this file.
 """
 import argparse
+import itertools
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]  # git prints some paths relative to the folder it runs in
@@ -27,10 +27,10 @@ DEPENDABOT_ID = 49699333
 ACTIONS_APP_ID = 15368
 REVIEW, HELD = "Review verdict", "Held for the maintainer"
 EXTERNAL_ID = "merge-checks"  # marks the check runs that this script wrote
-CHECK_RUNS = "the check runs"
-OTHER_WRITER = "another writer used the name of a merge check on this head"
-DECISION_LABEL = "blocked-decision"
-MAX_FILES, MAX_CLOSED_ISSUES, MAX_PRS = 3000, 30, 250
+HOLD_LABELS = {"blocked-decision", "needs-hugo"}
+MAX_FILES, MAX_CLOSED_ISSUES = 3000, 30
+RUN_SECONDS = 480  # no new work after this; the workflow's own time limits are longer
+RECENT = timedelta(minutes=30)  # longer than any run, see choose()
 CHANGELOG = "engine/CHANGELOG.md"
 
 HELD_PATH = re.compile(
@@ -38,10 +38,8 @@ HELD_PATH = re.compile(
     # What agents read or run.
     r"|(.*/)?(AGENTS|CLAUDE|CLAUDE\.local|GEMINI|AGENT_REVIEW)\.md"
     r"|(.*/)?\.(agents|claude|cursor|codex)/.*|(.*/)?\.mcp\.json|(.*/)?\.vscode/tasks\.json"
-    r"|\.git-hooks/.*|scripts/setup-agent-tools\.sh"
-    # What judges a pull request.
-    r"|\.github/.*|(.*/)?CODEOWNERS|scripts/(red_team|merge_checks|tests)/.*|justfile"
-    r"|scripts/(attribution_gate|changelog_gate|lint-adapter-boundary|setup-rulesets)\.sh)$",
+    # What judges a pull request, or runs on a maintainer's machine.
+    r"|\.git-hooks/.*|\.github/.*|(.*/)?CODEOWNERS|(docs/)?scripts/.*|justfile)$",
     re.S | re.I,
 )
 MANIFEST = re.compile(
@@ -55,16 +53,13 @@ CLOSES = re.compile(
 )
 WORK_BRANCH = re.compile(r"^(?:issue|fix)/(\d+)-", re.I)
 
-RECORD_LINE = re.compile(r"^(?:[^\w>]|_)*verdict[*_`]*:", re.I)
-# A verdict in another place or form. It is never clean, but it may be newer than a clean one.
-LOOSE_RECORD = re.compile(r"\bverdict\W{0,8}(?:CLEAN|BLOCK|incomplete)\b|\bred[- ]team\b[^\n:]{0,40}:\W{0,8}(?:CLEAN|BLOCK)\b", re.I)
-VERDICT = re.compile(r"^(?:[^\w>]|_)*Verdict[*_`]*:[\s*_`]*(CLEAN(?: with nits)?|BLOCK)(?![A-Za-z0-9])(.*)$")
-NAMED_SHA = r"(?:\(\s*head|(?:for|at)(?:\s+head)?)[\s*_`:]+[0-9a-f]{7,40}[*_`]*\)?"
-# Nothing else may follow CLEAN: "CLEAN once ..." and "CLEAN. Do not ..." are conditions.
-CLEAN_TAIL = re.compile(rf"^[\s*_`]*(?:{NAMED_SHA}[\s*_`]*)?(?:\u00b7[\s*_`]*ruling[*_`]*:.*)?$", re.I)
-TAIL_SHA = re.compile(r"\b(?:for|at|head)\W+([0-9a-f]{7,40})\b", re.I)
-HEAD_LINE = re.compile(r"^(?:[^\w>]|_)*Head\W+([0-9a-f]{7,40})\b", re.I)
-RULING = re.compile(r"(?:^|[.;,(|\u2014\u00b7-]\s*)\W*ruling[*_`]*:([^\n]*)", re.I | re.M)
+KIND = r"(?!none\b)[a-z0-9]+(?:-[a-z0-9]+)*"
+# The whole format of a review record. Nothing else is one.
+RECORD = re.compile(rf"Verdict: (CLEAN|BLOCK|CLEAN with nits) \u00b7 ruling: (none|{KIND}(?:, {KIND})*)\nHead ([0-9a-f]{{40}})(?:\n(?:[ \t]*\n|Reviewer:|Rests on:|[ \t]*\Z)|\Z)")
+MARKUP = re.compile(r"\[x\]|</?\w[^<>]*>", re.I)  # a ticked task and an HTML tag: markup that holds letters
+VERDICT_LINE = re.compile(r"[\W\d_]*verdict", re.I)
+RULING_LINE = re.compile(r"[\W\d_]*ruling[*_`]*:", re.I)
+VERDICT_LIKE = re.compile(r"verdict.{0,40}?[:\u2013\u2014-]", re.I | re.S)
 SAFE_PATH = re.compile(r"[\w./+-]{1,200}", re.A)
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -80,73 +75,30 @@ class Missing(Unread):
 # ---- facts from text ----
 
 
-def split_visible(body):
-    """(visible lines, lines in a fenced block or an HTML comment, lines indented like a code block)."""
-    comments = re.findall(r"<!--.*?(?:-->|\Z)", body, re.S)
-    out, code, indented, fence = [], [], [], None
-    for line in re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S).splitlines():
-        mark = re.match(r" {0,3}(`{3,}|~{3,})", line)
-        if mark and (fence is None or mark[1].startswith(fence)):
-            fence = mark[1] if fence is None else None
-        elif fence is not None:
-            code.append(line)
-        else:
-            (indented if line.expandtabs(4).startswith("    ") else out).append(line)
-    return out, code + [re.sub(r"^\s*<!--", "", line) for text in comments for line in text.splitlines()], indented
-
-
-def rulings(text):
-    """What follows each `ruling:`, to the end of its line. Only the exact word `none` is no ruling. "" is a bare line."""
-    return {re.sub(r"\.$", "", value.strip(" \t\r*_`")).strip(" \t*_`").lower() for value in RULING.findall(text)}
-
-
 def parse_record(body):
-    """One review record as {word, sha, ruling, proper}, or None when the text says nothing about a review.
+    """One comment as {word, sha, ruling}, or None for an ordinary comment.
 
-    `word` is CLEAN, BLOCK or None. None cannot be read as one of the two: another word, a condition, a verdict in
-    a code block, or two that differ. It still counts as the newest record. A text without a `Verdict:` line but with
-    the word BLOCK, a loose verdict or a bare `ruling:` is such a record too, until a newer record replaces it.
+    `word` is CLEAN, BLOCK or None. None is an unclear record: a verdict in another form, or a second verdict beside
+    a proper one. It counts as the newest record, so the check waits. `ruling` is True when a proper record names a kind.
     """
-    body = body or ""
-    lines, hidden, indented = split_visible(body)
-    found = [line for line in lines if RECORD_LINE.match(line)]
-    unclear = any(RECORD_LINE.match(line) for line in hidden + (indented if found else []))
-    if not found and not unclear:
-        loose = any(LOOSE_RECORD.search(line) for line in lines if not line.lstrip().startswith(">"))
-        if not loose and not re.search(r"\bBLOCK\b", body) and "" not in rulings(body):
-            return None
-        return {"word": None, "sha": None, "ruling": set()}
-    words, shas = set(), []
-    for line in found:
-        match = VERDICT.match(line)
-        word, tail = (match[1][:5], match[2]) if match else (None, "")
-        words.add(None if word == "CLEAN" and not CLEAN_TAIL.match(tail) else word)
-        shas += TAIL_SHA.findall(tail)
-    shas += [match[1] for line in lines if (match := HEAD_LINE.match(line))]
-    longest = max(shas, key=len, default=None)
-    if longest and not all(longest.lower().startswith(s.lower()) for s in shas):
-        longest = None  # two different commits
-    word = "BLOCK" if "BLOCK" in words else "CLEAN" if words == {"CLEAN"} and not unclear else None
-    return {"word": word, "sha": longest and longest.lower(), "ruling": rulings("\n".join(lines))}
+    body = (body or "").replace("\r\n", "\n")
+    match = RECORD.match(body)
+    lines = [MARKUP.sub("", line) for line in body.split("\n")]
+    if match:
+        # Quoted lines are the words of another text. A line in a code block or an HTML comment counts.
+        second = any(VERDICT_LINE.match(line) for line in lines[1:] if not line.lstrip().startswith(">"))
+        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": match[2] != "none"}
+    if VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
+        return {"word": None, "sha": None, "ruling": False}
+    return None
 
 
-def read_records(texts):
-    """What the review records say, from [{author, at, body, dismissed}]. Only the maintainer's count."""
-    own = [t for t in texts if t["author"] == OWNER_ID]
-    records = []
-    for text in own:
-        record = parse_record(text["body"])
-        if record:
-            if not text["at"]:
-                raise Unread("the date of a review")
-            records.append((text["at"], {**record, **({"word": None} if text.get("dismissed") else {})}))
-    newest = [record for at, record in records if at == max(at for at, _ in records)]
+def read_records(comments):
+    """The newest review record, and whether any record names a ruling kind. Only the maintainer's comments count."""
+    records = [(c["updated_at"], record) for c in comments if account(c) == OWNER_ID and (record := parse_record(c["body"]))]
     # Two in the same second: the stricter one counts.
-    last = next((r for r in newest if r["word"] == "BLOCK"), newest[0] if newest and all(r == newest[0] for r in newest) else None)
-    last = last or {"word": None, "sha": None, "ruling": set()}
-    named = set().union(*[rulings(t["body"] or "") for t in own]) - {""}
-    # The newest record must say `ruling: none` itself, and no text of the maintainer may name a kind.
-    return {"word": last["word"], "sha": last["sha"], "ruling_none": last["ruling"] == {"none"} and named <= {"none"}}
+    _, last = max(records, key=lambda r: (r[0], ["CLEAN", None, "BLOCK"].index(r[1]["word"])), default=(None, {"word": None, "sha": None}))
+    return {"word": last["word"], "sha": last["sha"], "ruling": any(record["ruling"] for _, record in records)}
 
 
 def keeps_lines(before, after):
@@ -207,91 +159,80 @@ def decide(facts):
     if facts["base"] != "main":
         holds.append("the base branch is not main")
     if facts["same_head"]:
-        holds.append("another open pull request has the same head")
-    clash = {True: OTHER_WRITER, None: f"could not read {CHECK_RUNS}", False: ""}[facts["other_writer"]]
-    if clash:
-        holds.insert(0, clash)
-    if DECISION_LABEL in facts["labels"]:
-        holds.append(f"has the label {DECISION_LABEL}")
-    holds += [f"closes #{n}, which has the label {DECISION_LABEL}" for n in sorted(facts["waiting_issues"])]
+        holds.append(facts["same_head"])
+    holds += [f"has the label {name}" for name in sorted(HOLD_LABELS & facts["labels"])]
+    holds += [f"closes #{n}, which has a label that holds" for n in sorted(facts["waiting_issues"])]
+    if facts["ruling"]:
+        holds.append("a review names a ruling that the maintainer decides")
 
     word = facts["word"] if facts["covers"] is True else None
-    if clash:
-        review = ("fail", [clash])
+    if facts["changes_requested"]:
+        review = ("fail", ["the maintainer requested changes"])
     elif word == "BLOCK":
         review = ("fail", ["the newest review blocks"])
-    elif word == "CLEAN" and facts["ruling_none"] is not True:
-        review = ("pass", ["not decided"])
-        holds.append("the review leaves the decision to the maintainer")
     elif word == "CLEAN":
-        review = ("pass", [])
+        review = ("pass", ["not decided"] if facts["ruling"] else [])
     elif facts["author"] == DEPENDABOT_ID:
         review = ("pass", ["not decided: not reviewed"])
-        holds.append("not reviewed")
     else:
         review = ("waiting", [])
     return {REVIEW: review, HELD: ("fail", holds) if holds else ("pass", [])}
 
 
-def broken(note):
-    """The results when there are no facts to decide on."""
-    return {REVIEW: ("fail", [note]), HELD: ("fail", [note])}
-
-
-def payload(state, notes, mode, head):
-    """The body of one check run. In report mode it is always `neutral`."""
-    prefix = {"pass": "would pass", "fail": "would block"} if mode == "report" else {"pass": "passed", "fail": "blocked"}
-    title = "waiting for a review" if state == "waiting" else prefix[state] + (f": {notes[0]}" if notes else "")
+def payload(state, notes, head):
+    """The body of one check run. It is always `neutral`; the title says what the check would do."""
+    title = {"pass": "would pass", "fail": "would block", "waiting": "waiting for a review"}[state] + (f": {notes[0]}" if notes else "")
     if len(notes) > 1:
         title += f" (and {len(notes) - 1} more)"
-    summary = "\n".join([f"- {note}" for note in notes] + [f"- evaluated at {head}"])
-    if mode == "report":
-        summary += "\n\nReport only: this check blocks nothing."
-    body = {"output": {"title": title, "summary": summary}, "external_id": EXTERNAL_ID}
-    if mode == "report":
-        return {**body, "status": "completed", "conclusion": "neutral"}
-    if state == "waiting":
-        return {**body, "status": "in_progress"}
-    return {**body, "status": "completed", "conclusion": "success" if state == "pass" else "failure"}
+    summary = "\n".join([f"- {note}" for note in notes] + [f"- evaluated at {head}", "", "Report only: this check blocks nothing."])
+    return {"output": {"title": title, "summary": summary}, "external_id": EXTERNAL_ID, "status": "completed", "conclusion": "neutral"}
 
 
-# ---- reads ----
+# ---- requests and git ----
+
+deadline = float("inf")  # main() sets it
+used = {"requests": 0, "left": {}}  # `left`: x-ratelimit-remaining of each budget
 
 
-def get(path, what, pages=None, query=None):
-    """One read. `pages`: read every page and join the lists ("" for a bare list, else the key that holds it).
-    `query`: a GraphQL query, which GitHub takes only as a POST. It changes nothing."""
-    command = ["gh", "api", "--method", "POST" if query else "GET", path] + (["--paginate"] if pages is not None else [])
-    if query:
-        command += ["-f", f"query={query}"]
+def request(method, path, what, body=None):
+    """(the JSON answer, True when there is a next page), after at most three tries."""
+    command = ["gh", "api", "-i", "--method", method, path] + (["--input", "-"] if body else [])
     for attempt in range(3):
         if attempt:
             time.sleep(3 * attempt)
+        if time.monotonic() >= deadline:
+            break
+        used["requests"] += 1
         try:
-            out = subprocess.run(command, capture_output=True, timeout=120)
-            decoder, items, text = json.JSONDecoder(), [], out.stdout.decode().strip()
-            if out.returncode:
-                if pages is None and not query and str(json.loads(text).get("status")) in ("404", "410"):
-                    raise Missing(what)
-                continue
-            if pages is None:
-                return json.loads(text)
-            if not text:
-                continue
-            while text:
-                page, end = decoder.raw_decode(text)
-                items += page[pages] if pages else page
-                text = text[end:].strip()
-            return items
-        except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError):
+            out = subprocess.run(command, input=json.dumps(body).encode() if body else None, capture_output=True, timeout=60)
+            head, _, text = out.stdout.decode().replace("\r\n", "\n").partition("\n\n")
+            headers = dict(re.findall(r"^([\w-]+): (.*)$", head.lower(), re.M))
+            used["left"][headers.get("x-ratelimit-resource", "?")] = headers.get("x-ratelimit-remaining", "?")
+            if re.match(r"http/\S+ (404|410)\b", head, re.I):
+                raise Missing(what)
+            if out.returncode == 0:
+                return json.loads(text), 'rel="next"' in headers.get("link", "")
+        except (subprocess.TimeoutExpired, ValueError):
             continue
     raise Unread(what)
 
 
+def read_all(path, what, key=None):
+    """Every page of a list. `key`: the name of the list in the answer, None when the answer is the list."""
+    items = []
+    for page in itertools.count(1):
+        answer, more = request("GET", f"repos/{REPO}/{path}per_page=100&page={page}", what)
+        items += answer[key] if key else answer
+        if not more:
+            return items
+
+
 def git(*args, what, accept=(0,)):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}
+    if time.monotonic() >= deadline:
+        raise Unread(what)
     try:
-        out = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, timeout=300, env=env)
+        out = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, timeout=60, env=env)
     except subprocess.TimeoutExpired:
         raise Unread(what) from None
     if out.returncode not in accept:
@@ -311,36 +252,27 @@ def merge_base(main, sha, what):
     return git("merge-base", main, sha, what=what).decode().strip()
 
 
-def changed_lines(main, sha, what):
-    """The change of `sha` against its merge base: file headers and every added or removed line.
-
-    No context lines, no `index` or hunk lines, no engine/CHANGELOG.md. The content of a binary file counts.
-    """
-    diff = git(*DIFF, "-M", "--binary", merge_base(main, sha, what), sha, "--", ":/", f":(top,exclude){CHANGELOG}", what=what)
-    return [line for line in diff.split(b"\n") if not line.startswith((b"index ", b"@@ "))]
-
-
 def changelog_grew(main, head, reviewed, what):
-    """True when engine/CHANGELOG.md is a regular file that keeps every line the reviewed change added to it, and the
-    head removes no more lines of main than the reviewed change did. Blank lines do not count."""
+    """True when engine/CHANGELOG.md is a regular file that keeps every line the reviewed change added to it, the head
+    removes no more lines of main than the reviewed change did, and no release heading came after the review. Blank
+    lines do not count."""
     def change(sha):
         diff = git(*DIFF, "--no-renames", "--text", merge_base(main, sha, what), sha, "--", f":(top,literal){CHANGELOG}", what=what)
         lines = diff.partition(b"\n@@ ")[2].split(b"\n")[1:]
         return bool(diff), *([x[1:] for x in lines if x.startswith(sign) and x[1:].strip()] for sign in (b"+", b"-"))
-
-    (before, added, removed), (after, _, removed_now) = change(reviewed), change(head)
+    (before, added, removed), (after, added_now, removed_now) = change(reviewed), change(head)
     if not before and not after:
         return True
     if not git("ls-tree", head, "--", CHANGELOG, what=what).startswith(b"100644 blob "):
         return False
     text = git("cat-file", "blob", f"{head}:{CHANGELOG}", what=what)
-    return removed == removed_now and keeps_lines(added, text.split(b"\n"))
+    headings, headings_now = ([line for line in lines if line.startswith(b"## ")] for lines in (added, added_now))
+    return removed == removed_now and headings == headings_now and keeps_lines(added, text.split(b"\n"))
 
 
-def same_place(main, head, reviewed, what):
-    """True when a clean merge of main into the reviewed commit gives the files of the head, changelog aside.
-    The changed lines alone have no position, so a moved block would look the same."""
-    start = merge_base(main, head, what)
+def same_place(start, head, reviewed, what):
+    """True when a clean merge of `start`, the point of main that the head has, into the reviewed commit gives the files
+    of the head, changelog aside."""
     # Exit 1 is a conflict. One in the changelog is judged by changelog_grew().
     out = git("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", reviewed, start, what=what, accept=(0, 1))
     tree, *conflicts = [part.decode("utf-8", "replace") for part in out.split(b"\0") if part]
@@ -350,43 +282,42 @@ def same_place(main, head, reviewed, what):
     return set(conflicts) | set(differ) - {""} <= {CHANGELOG}
 
 
-def full_sha(main, head, named, what):
-    """The commit that a record names. A short name must fit exactly one commit of the pull request itself."""
-    if len(named) == 40:
-        fetch(named, what)
-        return named
-    commits = git("rev-list", f"{main}..{head}", what=what).decode().split()
-    fits = [sha for sha in commits if sha.startswith(named)]
-    return fits[0] if len(fits) == 1 else None
-
-
-def covers(main, head, named):
-    """True when a record that names `named` speaks for `head`: the same commit, or the same change in the same place."""
-    what = "the reviewed commit"
-    if named == head:
-        return True
-    reviewed = full_sha(main, head, named, what) if named else None
+def covers(main, head, reviewed):
+    """True when a record for `reviewed` speaks for `head`: the same commit, or the same change in the same place."""
     if reviewed in (None, head):
         return reviewed == head
-    lines = changed_lines(main, reviewed, what)
-    return (any(lines) and lines == changed_lines(main, head, what) and same_place(main, head, reviewed, what)
-            and changelog_grew(main, head, reviewed, what))  # fmt: skip
+    what = "the reviewed commit"
+    fetch(reviewed, what)
+    base, start = merge_base(main, reviewed, what), merge_base(main, head, what)
+    # A commit of main is no change. A review on a newer main than the head has did not see the head's own difference.
+    if base == reviewed or merge_base(start, reviewed, what) != base:
+        return False
+    return same_place(start, head, reviewed, what) and changelog_grew(main, head, reviewed, what)
+
+
+# ---- facts from GitHub ----
 
 
 def linked(number):
-    """GitHub's own list of the issues that a merge closes, with links that no text shows, and two counts."""
+    """What one GraphQL read gives: the issues that a merge closes (with links that no text shows), two counts, and
+    whether the maintainer's last review requests changes. A dismissed review has another state."""
     what = "the linked issues"
-    fields = "changedFiles comments{totalCount} closingIssuesReferences(first:50){totalCount nodes{number repository{nameWithOwner} labels(first:100){totalCount nodes{name}}}}"
+    fields = ("changedFiles comments{totalCount} latestOpinionatedReviews(first:100){totalCount nodes{state author{... on User{databaseId}}}} "
+              "closingIssuesReferences(first:50){totalCount nodes{number repository{nameWithOwner} labels(first:100){totalCount nodes{name}}}}")  # fmt: skip
     owner, name = REPO.split("/")
-    answer = get("graphql", what, query=f'{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{number}){{{fields}}}}}}}')
+    # GitHub takes a query only as a POST. It changes nothing.
+    answer, _ = request("POST", "graphql", what, {"query": f'{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{number}){{{fields}}}}}}}'})
     try:
         pr = answer["data"]["repository"]["pullRequest"]
-        issues = pr["closingIssuesReferences"]
-        if answer.get("errors") or any(part["totalCount"] > len(part["nodes"]) for part in [issues] + [n["labels"] for n in issues["nodes"]]):
+        issues, reviews = pr["closingIssuesReferences"], pr["latestOpinionatedReviews"]
+        if answer.get("errors") or any(part["totalCount"] > len(part["nodes"]) for part in [issues, reviews] + [n["labels"] for n in issues["nodes"]]):
             raise Unread(what)
-        waiting = {n["number"] for n in issues["nodes"] if DECISION_LABEL in label_names(n)}
-        read = {n["number"] for n in issues["nodes"] if n["repository"]["nameWithOwner"].lower() == REPO}
-        return {"waiting": waiting, "read": read, "comments": pr["comments"]["totalCount"], "files": pr["changedFiles"]}
+        return {
+            "waiting": {n["number"] for n in issues["nodes"] if HOLD_LABELS & label_names(n)},
+            "read": {n["number"] for n in issues["nodes"] if n["repository"]["nameWithOwner"].lower() == REPO},
+            "changes_requested": any(r["state"] == "CHANGES_REQUESTED" and (r["author"] or {}).get("databaseId") == OWNER_ID for r in reviews["nodes"]),
+            "comments": pr["comments"]["totalCount"], "files": pr["changedFiles"],
+        }  # fmt: skip
     except (KeyError, TypeError):
         raise Unread(what) from None
 
@@ -394,11 +325,6 @@ def linked(number):
 def label_names(item):
     labels = item["labels"]
     return {label["name"].lower() for label in (labels["nodes"] if isinstance(labels, dict) else labels)}
-
-
-def twins(pr, rows):
-    """Open pull requests of this repository's own branches with the same head. A fork cannot touch the result of another one."""
-    return [r for r in rows if r["head"]["sha"] == pr["head"]["sha"] and r["number"] != pr["number"] and from_here(r)]
 
 
 def from_here(pr):
@@ -409,15 +335,20 @@ def account(item):
     return (item["user"] or {}).get("id")
 
 
-def gather(pr, rows, runs):
+def twins(pr, rows):
+    """The other open pull requests with the same head. They share one pair of check runs."""
+    return [r for r in rows if r["head"]["sha"] == pr["head"]["sha"] and r["number"] != pr["number"]]
+
+
+def gather(pr, rows):
     """Every fact that decide() needs. A failed read is named in `unread`; its facts stay on the holding side.
-    `rows`: the open pull requests. `runs`: the check runs with the name of a merge check, None when unread."""
-    head, base, number, author = pr["head"]["sha"], f"repos/{REPO}", pr["number"], account(pr)
+    `rows`: the open pull requests."""
+    head, number, author, others = pr["head"]["sha"], pr["number"], account(pr), twins(pr, rows)
     facts = {
         "unread": [], "paths": None, "changed_files": 0, "release": None, "breaking": "!:" in (pr["title"] or ""), "author": author,
-        "head_repo": (pr["head"]["repo"] or {}).get("full_name"), "base": pr["base"]["ref"], "same_head": bool(twins(pr, rows)),
-        "other_writer": None if runs is None else any(foreign(r) for r in runs), "labels": label_names(pr), "waiting_issues": set(),
-        "word": None, "sha": None, "covers": None, "ruling_none": None,
+        "head_repo": (pr["head"]["repo"] or {}).get("full_name"), "base": pr["base"]["ref"], "labels": label_names(pr), "waiting_issues": set(),
+        "same_head": "" if not others else "another open pull request has the same head" if all(map(from_here, others)) else "an open pull request from a fork has the same head",
+        "word": None, "sha": None, "covers": None, "ruling": False, "changes_requested": False,
     }  # fmt: skip
     messages, main, links = "", None, None
 
@@ -430,16 +361,13 @@ def gather(pr, rows, runs):
     def links_and_counts():
         nonlocal links
         links = linked(number)
-        facts.update(changed_files=links["files"], waiting_issues=links["waiting"])
+        facts.update(changed_files=links["files"], waiting_issues=links["waiting"], changes_requested=links["changes_requested"])
 
-    def reviews():
-        comments = get(f"{base}/issues/{number}/comments?per_page=100", "the comments", pages="")
+    def records():
+        comments = read_all(f"issues/{number}/comments?", "the comments")
         if links and len(comments) < links["comments"]:
             raise Unread("the comments")
-        texts = [{"author": account(c), "at": c["created_at"], "body": c["body"]} for c in comments]
-        for r in get(f"{base}/pulls/{number}/reviews?per_page=100", "the reviews", pages=""):
-            texts.append({"author": account(r), "at": r.get("submitted_at"), "body": r["body"], "dismissed": r["state"] == "DISMISSED"})
-        facts.update(read_records(texts))
+        facts.update(read_records(comments))
 
     def files():
         nonlocal messages, main
@@ -469,13 +397,13 @@ def gather(pr, rows, runs):
             raise Unread("the closed issues")
         for n in sorted(numbers):
             try:
-                if DECISION_LABEL in label_names(get(f"{base}/issues/{n}", f"issue #{n}")):
+                if HOLD_LABELS & label_names(request("GET", f"repos/{REPO}/issues/{n}", f"issue #{n}")[0]):
                     facts["waiting_issues"].add(n)
             except Missing:  # no such issue: a merge closes nothing
                 pass
 
     step(links_and_counts)
-    step(reviews)
+    step(records)
     step(files)
     step(coverage)
     if author == OWNER_ID:  # any other pull request is held already
@@ -486,52 +414,26 @@ def gather(pr, rows, runs):
 # ---- writes ----
 
 
-def send(method, path, body):
-    for attempt in range(3):
-        if attempt:
-            time.sleep(3 * attempt)
-        try:
-            out = subprocess.run(["gh", "api", "--method", method, path, "--input", "-"], input=json.dumps(body).encode(), capture_output=True, timeout=120)
-            if out.returncode == 0:
-                return json.loads(out.stdout)
-        except (subprocess.TimeoutExpired, ValueError):
-            continue
-    raise Unread("the answer to a check run write")
-
-
-def named_runs(head):
-    """The check runs of GitHub Actions on this head that have the name of a merge check, whoever wrote them."""
-    rows = get(f"repos/{REPO}/commits/{head}/check-runs?filter=all&per_page=100", CHECK_RUNS, pages="check_runs")
-    return [r for r in rows if r["name"] in (REVIEW, HELD) and (r["app"] or {}).get("id") == ACTIONS_APP_ID]
-
-
-def foreign(run):
-    return run["external_id"] != EXTERNAL_ID
+def written(head):
+    """The check runs on this head that this script wrote."""
+    rows = read_all(f"commits/{head}/check-runs?filter=all&", "the check runs", "check_runs")
+    return [r for r in rows if r["external_id"] == EXTERNAL_ID and (r["app"] or {}).get("id") == ACTIONS_APP_ID]
 
 
 def same(run, body):
     output = run.get("output") or {}
     return ((run["status"], run["conclusion"], output.get("title"), output.get("summary"))
-            == (body["status"], body.get("conclusion"), body["output"]["title"], body["output"]["summary"]))  # fmt: skip
+            == (body["status"], body["conclusion"], body["output"]["title"], body["output"]["summary"]))  # fmt: skip
 
 
 def publish(name, head, body, runs):
-    """Update the check run of this name in place, so no older result stays beside it. Write a new one when there is
-    none, when the present ones could not be read (`runs` is None), or when another writer used the name."""
-    here = sorted((r for r in runs or [] if r["name"] == name), key=lambda r: r["id"])
-    own = [r for r in here if not foreign(r)]
-    if not own or (len(own) < len(here) and not (here[-1] is own[-1] and same(own[-1], body))):
-        send("POST", f"repos/{REPO}/check-runs", {"name": name, "head_sha": head, **body})
+    """Update the check run of this name in place, so no older result stays beside it, or write the first one."""
+    own, what = [r for r in runs if r["name"] == name], "the answer to a check run write"
+    if not own:
+        request("POST", f"repos/{REPO}/check-runs", what, {"name": name, "head_sha": head, **body})
     for run in own:
-        if same(run, body):
-            continue
-        path = f"repos/{REPO}/check-runs/{run['id']}"
-        answer = send("PATCH", path, body)
-        if answer["status"] != body["status"] or answer["conclusion"] != body.get("conclusion"):
-            # A finished run that did not reopen must not keep its old conclusion.
-            answer = send("PATCH", path, {**body, "status": "completed", "conclusion": "action_required"})
-            if answer["conclusion"] != "action_required":
-                raise Unread("the answer to a check run write")
+        if not same(run, body):
+            request("PATCH", f"repos/{REPO}/check-runs/{run['id']}", what, body)
 
 
 def write_order(results):
@@ -539,42 +441,30 @@ def write_order(results):
     return sorted((REVIEW, HELD), key=lambda name: results[name][0] == "pass")
 
 
-def find(number, write):
-    """(pull request, the open ones), or (None, rows) when there is nothing to write."""
-    rows = get(f"repos/{REPO}/pulls?state=open&per_page=100", "the open pull requests", pages="")
-    pr = next((r for r in rows if r["number"] == number), None)
-    if not write:
-        return pr or get(f"repos/{REPO}/pulls/{number}", "the pull request"), rows
-    if not pr or pr["base"]["ref"] != "main":
-        return None, rows
-    # A fork can open a pull request with the head of another one. It must not write over that result.
-    return None if not from_here(pr) and twins(pr, rows) else pr, rows
+def warn(text):
+    print(f"::warning::{text}")
 
 
-def evaluate(number, mode, write):
+def evaluate(pr, rows, write):
+    number, head, runs = pr["number"], pr["head"]["sha"], []
+    if write and not from_here(pr) and any(map(from_here, twins(pr, rows))):
+        # A fork can open a pull request with the head of another one. It must not write over that result.
+        print(f"#{number}: nothing to write")
+        return
     try:
-        pr, rows = find(number, write)
-        if pr is None:
-            print(f"#{number}: nothing to write")
-            return
-        head, results = pr["head"]["sha"], None
-    except Unread as error:
-        # Git still knows the head, so the pull request can show why it is held.
-        head = git("ls-remote", "origin", f"refs/pull/{number}/head", what="the head").decode()[:40]
-        if not SHA.fullmatch(head):
-            raise Unread("the head") from None
-        results = broken(f"could not read {error}")
-    try:
-        runs = named_runs(head)
-    except Unread:
-        runs = None
-    if results is None:
+        facts = gather(pr, rows)
         try:
-            results = decide(gather(pr, rows, runs))
-        except Exception:  # an unknown state must hold, never leave an old result in place
-            results = broken("the evaluation failed")
+            runs = written(head)
+        except Unread as error:  # then a new pair is written
+            facts["unread"].append(str(error))
+        for name in facts["unread"]:
+            warn(f"#{number}: could not read {name}")
+        results = decide(facts)
+    except Exception:  # an unknown state must hold, never leave an old result in place
+        warn(f"#{number}: the evaluation failed")
+        results = {name: ("fail", ["the evaluation failed"]) for name in (REVIEW, HELD)}
     print(f"#{number} head {head}")
-    bodies = {name: payload(state, notes, mode, head) for name, (state, notes) in results.items()}
+    bodies = {name: payload(state, notes, head) for name, (state, notes) in results.items()}
     for name, body in bodies.items():
         print(f"  {name}: {body['output']['title']}")
         print("".join(f"    - {note}\n" for note in results[name][1]), end="")
@@ -583,39 +473,57 @@ def evaluate(number, mode, write):
             publish(name, head, bodies[name], runs)
 
 
-def pick(number):
-    """The open pull requests against main: the one with this number, or all of them without a number."""
-    rows = get(f"repos/{REPO}/pulls?state=open&per_page=100", "the open pull requests", pages="")
-    rows = [r for r in rows if r["base"]["ref"] == "main" and (not number or r["number"] == int(number))]
-    rows.sort(key=lambda r: (account(r) != OWNER_ID, -r["number"]))
-    return [r["number"] for r in rows[:MAX_PRS]]
+def choose(rows, number, now):
+    """The pull requests to evaluate, the maintainer's first. Without a number: every open one against main.
+
+    With a number: that one, and each one updated lately. GitHub keeps one waiting run and drops the one before it,
+    so a run must also do the work of the runs that it replaced. A new or edited comment moves `updated_at`.
+    """
+    since = (now - RECENT).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = [r for r in rows if r["base"]["ref"] == "main" and (not number or r["number"] == int(number) or r["updated_at"] >= since)]
+    return sorted(rows, key=lambda r: (str(r["number"]) != number, account(r) != OWNER_ID, -r["number"]))
+
+
+def run(number, write):
+    rows = read_all("pulls?state=open&", "the open pull requests")
+    if write or not number:
+        chosen = choose(rows, number, datetime.now(timezone.utc))
+    else:
+        chosen = [request("GET", f"repos/{REPO}/pulls/{number}", "the pull request")[0]]  # a dry run also takes a closed one
+    for pr in chosen:
+        if time.monotonic() >= deadline:
+            warn("out of time: the other pull requests keep their old results until the next run")
+            break
+        try:
+            evaluate(pr, rows, write)
+        except Exception as error:  # one pull request never stops the others
+            warn(f"#{pr['number']}: {problem(error)}, so an old result can stay until the next run")
+
+
+def problem(error):
+    """Fixed words only: the text of another exception could hold text of the pull request."""
+    return f"could not read {error}" if isinstance(error, Unread) else "the run failed"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compute the merge checks of a pull request.")
-    commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("pick")
-    one = commands.add_parser("evaluate")
-    one.add_argument("--pr", required=True, type=int)
-    one.add_argument("--mode", choices=("report", "enforce"), default="report")
-    one.add_argument("--write", action="store_true", help="write the check runs; without it nothing is written")
+    global deadline
+    parser = argparse.ArgumentParser(description="Compute the merge checks of open pull requests.")
+    parser.add_argument("--pr", default="", help="a pull request number; empty means every open one")
+    parser.add_argument("--mode", choices=("report", "enforce"), default="report")
+    parser.add_argument("--write", action="store_true", help="write the check runs; without it nothing is written")
     args = parser.parse_args()
+    if args.mode != "report":
+        print("::error::enforce mode is not built yet, so nothing ran. Set MODE back to report")
+        return 2
+    if not re.fullmatch(r"[0-9]{0,9}", args.pr):
+        print("::error::--pr takes a number")
+        return 2
+    deadline = time.monotonic() + RUN_SECONDS
     try:
-        if args.command == "pick":
-            number = os.environ.get("EVENT_PR", "")
-            if number and not re.fullmatch(r"[0-9]{1,9}", number):
-                raise Unread("the event")
-            try:
-                prs = pick(number)
-            except Unread:  # one failed read must not fail a run on main; the timer tries again
-                print("::warning::could not read the open pull requests", file=sys.stderr)
-                prs = []
-            print(f"prs={json.dumps(prs)}")
-        else:
-            evaluate(args.pr, args.mode, args.write)
-    except Exception as error:  # no traceback: it could print text of the pull request
-        print(f"::error::{'could not read ' + str(error) if isinstance(error, Unread) else 'the run failed'}")
-        return 1
+        run(args.pr, args.write)
+    except Exception as error:  # a failed run must not turn main red; the timer tries again
+        warn(f"{problem(error)}, so every old result stays until the next run")
+    print(f"API requests: {used['requests']}. x-ratelimit-remaining: {', '.join(f'{k} {v}' for k, v in sorted(used['left'].items())) or 'unknown'}")
     return 0
 
 
