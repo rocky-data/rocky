@@ -9,8 +9,8 @@ name: merge-checks
 # never checked out: its commits are fetched and compared as data. A run reports on `main`, so the
 # script writes the results to the pull request's head commit.
 #
-# A new commit, a label and an edited title or body have no trigger here: `pull_request` would run the
-# pull request's own copy. They wait for the timer, a comment, a push to `main` or a start by hand:
+# A new commit, a label, an edited title or body and a review have no trigger here: those events would run
+# the pull request's own copy. They wait for the timer, a comment, a push to `main` or a start by hand:
 #   gh workflow run merge-checks.yml -f pr=<number>
 
 on:
@@ -22,7 +22,7 @@ on:
     branches: [main]
   # GitHub can start a timer late or skip it.
   schedule:
-    - cron: '7,22,37,52 0-23 * * 0-6'
+    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 0-23 * * 0-6'
   workflow_dispatch:
     inputs:
       pr:

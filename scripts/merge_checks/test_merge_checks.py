@@ -5,6 +5,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ def facts(**changes):
     return {
         "unread": [], "paths": ["docs/a.md"], "changed_files": 1, "release": False, "author": mc.OWNER_ID, "head_repo": mc.REPO,
         "base": "main", "same_head": False, "other_writer": False, "labels": set(), "waiting_issues": set(),
-        "word": "CLEAN", "sha": HEAD, "covers": True, "ruling_none": True, "runs": [], **changes,
+        "breaking": False, "word": "CLEAN", "sha": HEAD, "covers": True, "ruling_none": True, **changes,
     }  # fmt: skip
 
 
@@ -39,27 +40,34 @@ class Table(unittest.TestCase):
         count = passed = 0
         holds = [{}, {"labels": {mc.DECISION_LABEL}}, {"author": mc.DEPENDABOT_ID}, {"author": 1}, {"author": None}, {"head_repo": "x/rocky"}, {"head_repo": None},
                  {"release": True}, {"release": None}, {"paths": [".github/x"]}, {"paths": []}, {"paths": None}, {"changed_files": 3000}, {"base": "dev"},
-                 {"same_head": True}, {"other_writer": True}, {"waiting_issues": {7}}, {"unread": ["the comments"]}]  # fmt: skip
+                 {"same_head": True}, {"breaking": True}, {"other_writer": True}, {"other_writer": None}, {"waiting_issues": {7}}, {"unread": ["the comments"]}]  # fmt: skip
         for word, covering, ruling, hold in itertools.product(("CLEAN", "BLOCK", None), (True, False, None), (True, False, None), holds):
             count += 1
             with self.subTest(word=word, covers=covering, ruling_none=ruling, hold=hold):
                 result = mc.decide(facts(word=word, covers=covering, ruling_none=ruling, **hold))
                 (review, review_notes), (held, _) = result[mc.REVIEW], result[mc.HELD]
                 clean = word == "CLEAN" and covering is True
-                undecided = hold.get("author") == mc.DEPENDABOT_ID or "labels" in hold or (clean and ruling is not True)
-                if word == "BLOCK" and covering is True:
+                if "other_writer" in hold or (word == "BLOCK" and covering is True):
                     self.assertEqual(review, "fail")
-                elif undecided:
+                elif clean and ruling is not True:
                     self.assertEqual((review, review_notes, held), ("pass", ["not decided"], "fail"))
+                elif clean:
+                    self.assertEqual((review, review_notes), ("pass", []))
+                elif hold.get("author") == mc.DEPENDABOT_ID:
+                    self.assertEqual((review, review_notes, held), ("pass", ["not decided: not reviewed"], "fail"))
                 else:
-                    self.assertEqual((review, review_notes), ("pass" if clean else "waiting", []))
+                    self.assertEqual((review, review_notes), ("waiting", []))
                 self.assertEqual((review, held) == ("pass", "pass"), clean and ruling is True and not hold)
                 if hold:
                     self.assertEqual(held, "fail")
                 passed += (review, held) == ("pass", "pass")
         self.assertEqual((count, passed), (3 * 3 * 3 * len(holds), 1))
 
+    def test_no_facts(self):
+        self.assertEqual([state for state, _ in mc.broken("x").values()], ["fail", "fail"])
+
     def test_file_count(self):
+        self.assertEqual(states(facts(changed_files=3000)), ("pass", "fail"))
         self.assertEqual(states(facts(paths=["docs/a"] * 2999)), ("pass", "pass"))
         self.assertEqual(states(facts(paths=["docs/a"] * 3000)), ("pass", "fail"))
 
@@ -89,17 +97,27 @@ class Records(unittest.TestCase):
             "Verdict: CLEAN with nits · ruling: none\nHead b42b576ea. Reviewer: x": ("CLEAN", "b42b576ea", True),
             "**Verdict: CLEAN**\r\n**Head b42b576ea**\r\nruling: none": ("CLEAN", "b42b576ea", True),
             "**Verdict:** CLEAN for b42b576ea\nruling: none.": ("CLEAN", "b42b576ea", True),
+            "Verdict: **CLEAN with nits** at head `b42b576ea`\n**ruling:** `none`": ("CLEAN", "b42b576ea", True),
+            "Verdict: CLEAN · **ruling: none**\nHead b42b576ea": ("CLEAN", "b42b576ea", True),
             "__Verdict: BLOCK__\nHead b42b576ea\nruling: none": ("BLOCK", "b42b576ea", True),
             "note\nVerdict: BLOCK for " + HEAD: ("BLOCK", HEAD, False),
             "Verdict: CLEAN with nits (head b42b576ea)": ("CLEAN", "b42b576ea", False),
             "Verdict: CLEAN · ruling: persisted\nHead b42b576ea": ("CLEAN", "b42b576ea", False),
             "Verdict: CLEAN · ruling: none needed\nHead b42b576ea": ("CLEAN", "b42b576ea", False),
             "Verdict: CLEAN\nHead b42b576ea\nruling:": ("CLEAN", "b42b576ea", False),
+            **{f"Verdict: CLEAN · ruling: {kind}\nHead b42b576ea": ("CLEAN", "b42b576ea", False)
+               for kind in ("none, default", "none; schema", "none | schema", "none (but ask)", "none. Then ask", "none · ask", "nonesuch", "n/a")},
+            "Verdict: CLEAN\nHead b42b576ea\n```\nruling: none\n```": ("CLEAN", "b42b576ea", False),
+            "Verdict: CLEAN\nHead b42b576ea\n<!-- ruling: none -->": ("CLEAN", "b42b576ea", False),
+            # A condition is not a verdict.
+            **{f"Verdict: CLEAN{tail}\nHead b42b576ea\nruling: none": (None, "b42b576ea", True)
+               for tail in (". Do not merge before Friday", " (once the test is in)", " for docs, block for engine", " with nits, after the fix", " with doubts", " - almost", " | BLOCK")},
+            "Verdict: CLEAN for b42b576ea once the test is in\nruling: none": (None, "b42b576ea", True),
             # Records that say neither.
             "Verdict: incomplete · ruling: none\nHead b42b576ea": (None, "b42b576ea", True),
             "Verdict: CLEAN if the typo goes · ruling: none\nHead b42b576ea": (None, "b42b576ea", True),
             "Verdict: ~~CLEAN~~ · ruling: none\nHead b42b576ea": (None, "b42b576ea", True),
-            "Verdict: CLEAN | CLEAN with nits | BLOCK\nHead b42b576ea\nruling: none | <kind>": (None, "b42b576ea", True),
+            "Verdict: CLEAN | CLEAN with nits | BLOCK\nHead b42b576ea\nruling: none | <kind>": (None, "b42b576ea", False),
             "Verdict: clean\nHead b42b576ea\nruling: none": (None, "b42b576ea", True),
             # Two verdicts, two commits, no commit, a short commit.
             "Verdict: CLEAN\nVerdict: BLOCK\nHead b42b576ea\nruling: none": ("BLOCK", "b42b576ea", True),
@@ -111,7 +129,8 @@ class Records(unittest.TestCase):
                 self.assertEqual(self.read(text), want)
 
     def test_not_a_record(self):
-        for text in ("> Verdict: CLEAN\n> Head b42b576ea\n> ruling: none", "the verdict is fine", "", None):
+        for text in ("> Verdict: CLEAN\n> Head b42b576ea\n> ruling: none", "the verdict is fine", "    Verdict: CLEAN\n    ruling: none", "\tVerdict: CLEAN", "Decision on the open choice: keep the default.",
+                     "The new head only blocks a typo. Blocks merge: no", "", None):
             with self.subTest(text=text):
                 self.assertIsNone(mc.parse_record(text))
 
@@ -121,6 +140,31 @@ class Records(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(mc.parse_record(text)["word"])
 
+    def test_an_indented_verdict_beside_a_record_is_unclear(self):
+        self.assertIsNone(mc.parse_record(f"Verdict: CLEAN for {HEAD}\n\n    Verdict: BLOCK")["word"])
+
+    def test_a_later_text_is_unclear_until_a_newer_record(self):
+        def at(day, body):
+            return comment(body, at=f"2026-01-0{day}T00:00:00Z")
+
+        clean = f"Verdict: CLEAN · ruling: none\nHead {HEAD}"
+        for body in ("This is a BLOCK.", "> Verdict: BLOCK\nnot fixed", "Wait.\nruling:", "Wait. **ruling:**", "    a BLOCK in code"):
+            with self.subTest(body=body):
+                self.assertEqual(self.read(at(1, clean), at(2, body)), (None, None, False))
+                self.assertEqual(self.read(at(1, clean), at(2, body), at(3, clean)), ("CLEAN", HEAD, True))
+        for body in ("Decision on the open choice: keep it.", "The branch is updated."):
+            self.assertEqual(self.read(at(1, clean), at(2, body)), ("CLEAN", HEAD, True))
+
+    def test_a_kind_in_an_ordinary_text_counts(self):
+        for body in ("ruling: schema", "Note. Ruling: schema", "> ruling: schema", "```\nruling: schema\n```"):
+            self.assertEqual(self.read(comment(body, at="2025-01-01T00:00:00Z"), f"Verdict: CLEAN · ruling: none\nHead {HEAD}"), ("CLEAN", HEAD, False), body)
+
+    def test_two_in_the_same_second(self):
+        clean, block, odd = (f"Verdict: {word} · ruling: none\nHead {HEAD}" for word in ("CLEAN", "BLOCK", "later"))
+        self.assertEqual(self.read(clean, clean)[0], "CLEAN")
+        for texts, want in (((clean, block), "BLOCK"), ((odd, clean, block), "BLOCK"), ((clean, odd), None), ((clean, clean.replace(HEAD, OTHER)), None), ((clean, "Verdict: CLEAN for " + HEAD), None)):
+            self.assertEqual({self.read(*order)[0] for order in itertools.permutations(texts)}, {want})
+
     def test_the_newest_record_decides(self):
         clean = comment(f"Verdict: CLEAN · ruling: none\nHead {HEAD}", at="2026-01-02T00:00:00Z")
         for body in (f"Verdict: BLOCK · ruling: none\nHead {HEAD}", "Verdict: BLOCK", "Verdict: incomplete", "Red-team verdict: BLOCK"):
@@ -129,7 +173,7 @@ class Records(unittest.TestCase):
                 self.assertNotEqual(self.read(clean, later)[0], "CLEAN")
                 self.assertEqual(self.read(later, clean), self.read(clean, later))
                 self.assertEqual(self.read(clean, earlier)[0], "CLEAN")
-                self.assertIsNone(self.read(clean, {**later, "at": clean["at"]})[0])
+                self.assertNotEqual(self.read(clean, {**later, "at": clean["at"]})[0], "CLEAN")
 
     def test_a_stranger_changes_nothing(self):
         for author in (1, 41898282, mc.DEPENDABOT_ID, None):
@@ -153,10 +197,12 @@ class HoldRules(unittest.TestCase):
         for path in ("engine/install.sh", "AGENTS.md", "docs/CLAUDE.md", "AGENT_REVIEW.md", ".claude/skills/a/SKILL.md", "engine/.agents/skills/x",
                      ".claude/settings.json", "x/.claude/hooks/a.sh", ".mcp.json", ".git-hooks/commit-msg", "scripts/setup-agent-tools.sh", ".github/CODEOWNERS",
                      ".github/workflows/merge-checks.yml", "scripts/red_team/prompt.md", "scripts/attribution_gate.sh",
-                     "scripts/merge_checks/merge_checks.py", "scripts/merge_checks/test_merge_checks.py", ".github/a\nb"):  # fmt: skip
+                     "scripts/merge_checks/merge_checks.py", "scripts/merge_checks/test_merge_checks.py", ".github/a\nb",
+                     ".GitHub/workflows/a.yml", "agents.md", "Justfile", "justfile", "CLAUDE.local.md", "x/GEMINI.md", ".claude/new/a", "x/.agents/a", ".cursor/rules/a", "x/.codex/a",
+                     ".vscode/tasks.json", "docs/CODEOWNERS", "scripts/changelog_gate.sh", "scripts/lint-adapter-boundary.sh", "scripts/setup-rulesets.sh", "scripts/tests/a.test.sh"):  # fmt: skip
             with self.subTest(path=path):
                 self.assertEqual(states(facts(paths=["docs/a.md", path])), ("pass", "fail"))
-        for path in ("engine/CHANGELOG.md", "docs/github/a", "scripts/red_team.md", "engine/crates/a/install.sh"):
+        for path in ("engine/CHANGELOG.md", "docs/github/a", "scripts/red_team.md", "engine/crates/a/install.sh", ".vscode/settings.json", "docs/justfile.md"):
             with self.subTest(path=path):
                 self.assertEqual(states(facts(paths=[path])), ("pass", "pass"))
 
@@ -174,7 +220,7 @@ class HoldRules(unittest.TestCase):
             self.assertIsNone(mc.bumps_a_version([toml], patches))
 
     def test_closed_issues(self):
-        for text in ("Closes #12", "this does NOT close #12", "fixes: #12", "Resolved rocky-data/rocky#12", "fix https://github.com/rocky-data/rocky/issues/12", "closes GH-12"):
+        for text in ("Closes #12", "this does NOT close #12", "fixes: #12", "Resolved rocky-data/rocky#12", "fix https://github.com/rocky-data/rocky/issues/12", "closes GH-12", "Closes [#12](https://example.com)", "Closes [rocky-data/rocky#12](x)", "fixes **#12**"):
             self.assertEqual(mc.closed_issues([text], "x"), {12}, text)
         for text in ("see #12", "Closes other/repo#12", "encloses #12", None):
             self.assertEqual(mc.closed_issues([text], None), set(), text)
@@ -186,23 +232,34 @@ class HoldRules(unittest.TestCase):
 class Scratch(unittest.TestCase):
     """A scratch origin and a clone of it, with the script's git calls pointed at the clone."""
 
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.template = Path(folder.name)
+        one = cls()
+        one.origin = cls.template / "origin"
+        one.origin.mkdir()
+        one.sh("init", "-q", "-b", "main")
+        one.sh("config", "uploadpack.allowAnySHA1InWant", "true")
+        cls.base = one.commit({"a.rs": "".join(f"line {i}\n" for i in range(40)), mc.CHANGELOG: "old\n", "engine/Cargo.toml": 'version = "1"\n'})
+        one.sh("clone", "-q", ".", "../clone")
+        one.sh("checkout", "-q", "-b", "work")
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.origin, self.clone = Path(folder.name, "origin"), Path(folder.name, "clone")
-        self.origin.mkdir()
-        self.sh("init", "-q", "-b", "main")
-        self.sh("config", "uploadpack.allowAnySHA1InWant", "true")
-        self.base = self.commit({"a.rs": "".join(f"line {i}\n" for i in range(40)), "engine/CHANGELOG.md": "old\n", "engine/Cargo.toml": 'version = "1"\n'})
-        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.clone)], check=True, capture_output=True)
-        patch = mock.patch.object(mc, "HERE", self.clone)
+        shutil.copytree(self.template, folder.name, dirs_exist_ok=True)
+        self.origin, clone = Path(folder.name, "origin"), Path(folder.name, "clone")
+        subprocess.run(["git", "-C", str(clone), "remote", "set-url", "origin", str(self.origin)], check=True)
+        patch = mock.patch.object(mc, "ROOT", clone)
         patch.start()
         self.addCleanup(patch.stop)
-        self.sh("checkout", "-q", "-b", "work")
 
-    def sh(self, *args):
-        config = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
-        return subprocess.run(["git", "-C", str(self.origin), *config, *args], check=True, capture_output=True, text=True).stdout.strip()
+    def sh(self, *args, check=True):
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        config = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false"]
+        return subprocess.run(["git", "-C", str(self.origin), *config, *args], check=check, capture_output=True, text=True, env=env).stdout.strip()
 
     def commit(self, files, message="m"):
         for name, text in files.items():
@@ -210,7 +267,7 @@ class Scratch(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(text if isinstance(text, bytes) else text.encode())
         self.sh("add", "-A")
-        self.sh("commit", "-q", "-m", message)
+        self.sh("commit", "-q", "--allow-empty", "-m", message)
         return self.sh("rev-parse", "HEAD")
 
     def edit(self, line, text, name="a.rs"):
@@ -241,7 +298,7 @@ class Coverage(Scratch):
         reviewed = self.commit(self.edit(20, "new"))
         self.move_main()
         self.sh("merge", "-q", "--no-edit", "main")
-        head = self.commit({"engine/CHANGELOG.md": "an entry\n"})
+        head = self.commit({"engine/CHANGELOG.md": "old\nan entry\n"})
         self.assertTrue(self.covers(head, reviewed[:9]))
 
     def test_a_merge_commit_that_carries_a_code_change(self):
@@ -263,19 +320,96 @@ class Coverage(Scratch):
         (self.origin / "a.rs").chmod(0o755)
         self.assertFalse(self.covers(self.commit({}), reviewed[:9]))
 
-    def test_a_reviewed_commit_that_left_the_branch(self):
+    def test_a_moved_block(self):
+        lines = (self.origin / "a.rs").read_text().splitlines()
+        def at(place):
+            return self.commit({"a.rs": "\n".join(lines[:place] + ["moved()"] + lines[place:]) + "\n"})
+
+        reviewed, moved = at(5), at(30)
+        self.assertEqual(*(mc.changed_lines(self.base, self.fetched(sha), "x") for sha in (reviewed, moved)))
+        self.assertFalse(self.covers(moved, reviewed))
+        self.move_main()
+        self.sh("merge", "-q", "--no-edit", "main")
+        self.assertTrue(self.covers(self.sh("rev-parse", "HEAD"), moved))
+        self.assertFalse(self.covers(self.sh("rev-parse", "HEAD"), reviewed))
+
+    def fetched(self, sha):
+        mc.fetch(sha, "x")
+        return sha
+
+    def test_a_renamed_file(self):
+        self.sh("mv", "a.rs", "b.rs")
+        reviewed = self.commit(self.edit(20, "new", "b.rs"))
+        self.move_main()
+        self.sh("merge", "-q", "--no-edit", "main")
+        self.assertTrue(self.covers(self.sh("rev-parse", "HEAD"), reviewed[:9]))
+
+    def test_the_changelog(self):
+        """Only added lines are free, and only while it stays a regular file."""
+        reviewed = self.commit({**self.edit(20, "new"), mc.CHANGELOG: "old\nmine\n"})
+        for text, want in (("old\nmine\nmore\n", True), ("first\nold\n\nmine\n", True), ("old\n", False), ("old\nMINE\n", False), ("mine\n", False), ("", False)):
+            with self.subTest(text=text):
+                self.assertIs(self.covers(self.commit({mc.CHANGELOG: text}), reviewed[:9]), want)
+                self.sh("reset", "-q", "--hard", reviewed)
+        path = self.origin / mc.CHANGELOG
+        path.unlink()
+        self.assertFalse(self.covers(self.commit({}), reviewed[:9]))
+        self.sh("reset", "-q", "--hard", reviewed)
+        path.unlink()
+        path.symlink_to("old\nmine\n")
+        self.assertFalse(self.covers(self.commit({}), reviewed[:9]))
+        self.sh("reset", "-q", "--hard", reviewed)
+        path.chmod(0o755)
+        self.assertFalse(self.covers(self.commit({}), reviewed[:9]))
+
+    def test_a_conflict_in_the_changelog(self):
+        reviewed = self.commit({**self.edit(20, "new"), mc.CHANGELOG: "old\nmine\n"})
+        self.move_main({mc.CHANGELOG: "old\ntheirs\n"})
+        for text, want in (("old\ntheirs\nmine\n", True), ("old\nmine\n", False), ("old\ntheirs\n", False)):
+            with self.subTest(text=text):
+                self.sh("reset", "-q", "--hard", reviewed)
+                self.sh("merge", "-q", "main", check=False)
+                self.assertIs(self.covers(self.commit({mc.CHANGELOG: text}), reviewed[:9]), want)
+
+    def test_a_conflict_that_was_committed(self):
+        reviewed = self.commit(self.edit(1, "mine"))
+        main = self.move_main()
+        tree = self.sh("merge-tree", "--write-tree", "--no-messages", reviewed, main, check=False).split()[0]
+        head = self.sh("commit-tree", tree, "-p", reviewed, "-p", main, "-m", "with conflict markers")
+        for sha in (main, reviewed, head):
+            mc.fetch(sha, "x")
+        self.assertFalse(mc.same_place(main, head, reviewed, "x"))
+
+    def test_binary_content_is_a_changed_line(self):
+        one, two = (self.commit({"logo.png": b"\0" + text}) for text in (b"one", b"two"))
+        self.assertNotEqual(*(mc.changed_lines(self.base, self.fetched(sha), "x") for sha in (one, two)))
+
+    def test_a_name_of_a_commit(self):
         reviewed = self.commit(self.edit(20, "new"), "first message")
         self.sh("commit", "-q", "--amend", "-m", "second message")
         head = self.sh("rev-parse", "HEAD")
-        with mock.patch.object(mc, "get", return_value={"sha": reviewed}):
-            self.assertTrue(self.covers(head, reviewed[:9]))
-        for answer in ({"sha": OTHER}, {}):
-            with mock.patch.object(mc, "get", return_value=answer), self.assertRaises(mc.Unread):
-                self.covers(head, "c" * 9)
+        self.assertTrue(self.covers(head, reviewed))  # all 40 characters: the same change
+        self.assertFalse(self.covers(head, reviewed[:9]))  # a short name must be in the pull request
+        for named in (head[1:10], head[-9:], self.base[:9], "c" * 9):
+            self.assertFalse(self.covers(head, named), named)
+        with self.assertRaises(mc.Unread):
+            self.covers(head, "c" * 40)
+
+    def test_a_short_name_that_fits_two_commits(self):
+        one, two = "abcdef123" + "0" * 31, "abcdef123" + "1" * 31
+        for commits, want in (([one], one), ([one, two], None), ([], None), (["0" + one[1:]], None)):
+            with mock.patch.object(mc, "git", return_value="\n".join(commits).encode()):
+                self.assertEqual(mc.full_sha(OTHER, two, "abcdef123", "x"), want)
+        with mock.patch.object(mc, "full_sha", return_value=None):
+            self.assertFalse(mc.covers(OTHER, two, "abcdef123"))
+
+    def test_a_git_failure_is_a_failed_read(self):
+        with self.assertRaisesRegex(mc.Unread, "^x$"):
+            mc.git("rev-parse", "--verify", "no-such-ref", what="x")
 
     def test_an_empty_comparison_covers_nothing(self):
-        head = self.commit({"engine/CHANGELOG.md": "entry\n"})
-        self.assertFalse(self.covers(head, self.base[:9]))
+        head = self.commit({"engine/CHANGELOG.md": "old\nentry\n"})
+        self.assertFalse(self.covers(head, self.base))
 
 
 class WholeRun(Scratch):
@@ -284,22 +418,31 @@ class WholeRun(Scratch):
     def setUp(self):
         super().setUp()
         self.head = self.commit(self.edit(20, "new"), SECRET)
-        self.pr = {"number": 5, "state": "open", "title": f"fix: {SECRET}", "body": f"{SECRET}. Closes #9", "comments": 1, "changed_files": 1,
+        self.pr = {"number": 5, "state": "open", "title": f"fix: {SECRET}", "body": f"{SECRET}. Closes #9", "comments": 1,
                    "labels": [{"name": SECRET}], "user": {"id": mc.OWNER_ID}, "base": {"ref": "main"},
                    "head": {"sha": self.head, "ref": f"fix/8-{SECRET}", "repo": {"full_name": mc.REPO}}}  # fmt: skip
         self.comments = [{"user": {"id": mc.OWNER_ID}, "created_at": "2026-01-01T00:00:00Z", "body": f"Verdict: CLEAN · ruling: none\nHead {self.head}\n{SECRET}"}]
-        self.issue_labels, self.runs, self.sent, self.fails = [], [], [], ()
+        self.issue_labels, self.runs, self.sent, self.fails, self.reviews, self.links, self.rows, self.missing = [], [], [], (), [], [], [], ()
+        self.asked = []
 
     def review(self, head):
         """Make `head` the head of the pull request, with a clean record for it."""
         self.pr["head"]["sha"] = head
         self.comments[0]["body"] = f"Verdict: CLEAN · ruling: none\nHead {head}"
 
-    def get(self, path, what, pages=None):
+    def link(self, number, *labels, repo=mc.REPO):
+        return {"number": number, "repository": {"nameWithOwner": repo}, "labels": {"totalCount": len(labels), "nodes": [{"name": n} for n in labels]}}
+
+    def get(self, path, what, pages=None, query=None):
+        self.asked.append(path)
         if any(part in path for part in self.fails):
             raise mc.Unread(what)
-        for part, answer in (("/comments", self.comments), ("/reviews", []), ("/check-runs", self.runs), ("/pulls?", [self.pr, {"number": 7, "head": {"sha": OTHER}}]), ("/pulls/5", self.pr),
-                             ("/issues/", {"labels": self.issue_labels})):  # fmt: skip
+        if any(part in path for part in self.missing):
+            raise mc.Missing(what)
+        links = {"changedFiles": 1, "comments": {"totalCount": self.pr["comments"]}, "closingIssuesReferences": {"totalCount": len(self.links), "nodes": self.links}}
+        away = {"number": 7, "head": {"sha": OTHER, "repo": {"full_name": mc.REPO}}, "base": {"ref": "main"}, "user": None}
+        for part, answer in (("graphql", {"data": {"repository": {"pullRequest": links}}}), ("/comments", self.comments), ("/reviews", self.reviews), ("/check-runs", self.runs),
+                             ("/pulls?", [*([self.pr] if self.pr["state"] == "open" else []), away, *self.rows]), ("/pulls/5", self.pr), ("/issues/", {"labels": self.issue_labels})):  # fmt: skip
             if part in path:
                 return copy.deepcopy(answer)
         raise AssertionError(path)
@@ -329,36 +472,72 @@ class WholeRun(Scratch):
 
     def test_dry_run_writes_nothing(self):
         self.assertEqual(self.evaluate(write=False), {})
+        self.pr["state"] = "closed"
+        self.assertEqual(self.evaluate(write=False), {})
+        self.assertIn(f"repos/{mc.REPO}/pulls/5", self.asked)
 
     def test_each_failed_read_holds(self):
-        for part, review in (("/comments", "in_progress"), ("/reviews", "in_progress"), ("/issues/9", "success"), ("/issues/8", "success"), ("/pulls?", "success")):
+        for part, review in (("/comments", "in_progress"), ("/reviews", "in_progress"), ("/issues/9", "success"), ("/issues/8", "success"), ("graphql", "success")):
             with self.subTest(part=part):
                 self.fails = (part,)
                 self.assert_held("could not read ", review)
 
     def test_each_failed_git_read_holds(self):
         real = mc.git
-        self.comments[0]["body"] = f"Verdict: CLEAN · ruling: none\nHead {self.base}"
-        for command, review in (("fetch", "in_progress"), ("merge-base", "in_progress"), ("log", "in_progress"), ("diff", "in_progress"), ("cat-file", "in_progress"), ("rev-parse", "in_progress")):
-            def broken(*args, what, stop=command):
+        self.pr["head"]["sha"] = self.commit({mc.CHANGELOG: "old\nmore\n"})  # the record names the commit before it
+        self.comments[0]["body"] = f"Verdict: CLEAN · ruling: none\nHead {self.head[:9]}"
+        self.assertEqual(self.evaluate(), {mc.REVIEW: "success", mc.HELD: "success"})
+        for command, review in (("fetch", "in_progress"), ("merge-base", "in_progress"), ("log", "in_progress"), ("diff", "in_progress"), ("rev-list", "in_progress"), ("rev-parse", "in_progress"), ("merge-tree", "in_progress")):
+            def broken(*args, what, stop=command, accept=(0,)):
                 if args[0] == stop:
                     raise mc.Unread(what)
-                return real(*args, what=what)
+                return real(*args, what=what, accept=accept)
 
             with self.subTest(command=command), mock.patch.object(mc, "git", broken):
                 self.assert_held("could not read ", review)
 
-    def test_unreadable_check_runs_never_pass(self):
+    def test_unreadable_check_runs(self):
+        """A new failing pair is written, because an old pass may be there."""
         self.fails = ("/check-runs",)
+        self.assertEqual(self.evaluate(), {mc.REVIEW: "failure", mc.HELD: "failure"})
+        self.assertEqual([m for m, _, _ in self.sent], ["POST", "POST"])
+
+    def test_an_unreadable_pull_request_is_held(self):
+        self.sh("update-ref", "refs/pull/5/head", self.head)
+        self.fails = ("/pulls?",)
+        self.assertEqual(self.evaluate(), {mc.REVIEW: "failure", mc.HELD: "failure"})
+        self.assertEqual({b["head_sha"] for _, _, b in self.sent}, {self.head})
+        self.assertIn("could not read the open pull requests", self.sent[0][2]["output"]["title"])
+        self.sh("update-ref", "-d", "refs/pull/5/head")
         with self.assertRaises(mc.Unread):
             self.evaluate()
-        self.assertEqual(self.sent, [])
+
+    def test_reviews_count_like_comments(self):
+        def review(state):
+            return [{"user": {"id": mc.OWNER_ID}, "submitted_at": "2026-01-02T00:00:00Z", "state": state, "body": self.comments[0]["body"]}]
+
+        self.reviews = review("COMMENTED")
+        self.assertEqual(self.evaluate()[mc.REVIEW], "success")
+        self.reviews = review("DISMISSED")
+        self.assertEqual(self.evaluate()[mc.REVIEW], "in_progress")
+
+    def test_the_label(self):
+        self.pr["labels"] = [{"name": "Blocked-Decision"}]
+        self.assert_held("has the label blocked-decision")
+        self.comments, self.pr["comments"] = [], 0  # the label is no review
+        self.assert_held("has the label blocked-decision", "in_progress")
+
+    def test_title_and_branch(self):
+        title, branch = self.pr["title"], self.pr["head"]["ref"]
+        for new_title, new_branch, reason in (("chore: release 2.0", branch, "a release"), (title, "release/2.0", "a release"), ("fix!: drop it", branch, "the title marks a breaking change")):
+            self.pr["title"], self.pr["head"]["ref"] = new_title, new_branch
+            self.assert_held(reason)
 
     def test_a_short_comment_list_and_a_surprise_hold(self):
         self.pr["comments"] = 2
         self.assert_held("could not read the comments", "in_progress")
         with mock.patch.object(mc, "decide", side_effect=KeyError(SECRET)):
-            self.assert_held("the evaluation failed", "in_progress")
+            self.assert_held("the evaluation failed", "failure")
 
     def test_old_name_of_a_rename(self):
         self.move_main({".mcp.json": "{}\n" * 30})
@@ -376,12 +555,40 @@ class WholeRun(Scratch):
         self.pr["head"]["ref"] = "x"
         self.issue_labels = [{"name": mc.DECISION_LABEL}]
         self.assertEqual(self.evaluate()[mc.HELD], "success")
+        self.pr["title"] = "fix: closes #9"
+        self.assert_held("closes #9, ")
+        self.pr["title"] = "fix: a"
+        self.pr["body"] = "closes #5"  # its own number
+        self.assertEqual(self.evaluate()[mc.HELD], "success")
         self.review(self.commit({"b": "b\n"}, "closes #9"))
         self.assert_held("closes #9, ")
 
     def test_an_issue_that_waits(self):
         self.issue_labels = [{"name": "Blocked-Decision"}]
         self.assert_held("closes #8, ")
+
+    def test_linked_issues(self):
+        self.pr["body"] = ""
+        self.links = [self.link(9, "bug")]
+        self.assertEqual(self.evaluate()[mc.HELD], "success")
+        for link in (self.link(9, "Blocked-Decision"), self.link(9, mc.DECISION_LABEL, repo="other/repo")):
+            self.links = [self.link(3), link]
+            self.assert_held("closes #9, ")
+        self.links = [self.link(9)]
+        self.links[0]["labels"]["totalCount"] = 101
+        self.assert_held("could not read the linked issues")
+        with mock.patch.object(mc, "get", return_value={"data": {"repository": None}, "errors": [SECRET]}), self.assertRaises(mc.Unread):
+            mc.linked(5)
+
+    def test_which_issues_are_read(self):
+        self.missing = ("/issues/9", "/issues/8")  # they do not exist: nothing to close
+        self.assertEqual(self.evaluate()[mc.HELD], "success")
+        self.pr["body"] = " ".join(f"closes #{n}" for n in range(100, 131))
+        self.assert_held("could not read the closed issues")
+        self.pr["user"], self.pr["body"] = {"id": 1}, "closes #9"
+        self.asked = []
+        self.assert_held("written by another account")
+        self.assertFalse([p for p in self.asked if p.rsplit("/", 1)[-1].isdigit()])
 
     def test_skips_a_closed_pull_request_and_another_base(self):
         self.pr["state"] = "closed"
@@ -407,16 +614,61 @@ class WholeRun(Scratch):
         with mock.patch.object(mc, "send", side_effect=answers) as send:
             mc.publish(mc.REVIEW, self.head, mc.payload("waiting", [], "enforce", self.head), [run])
         self.assertEqual(send.call_args[0][2]["conclusion"], "action_required")
+        with mock.patch.object(mc, "send", side_effect=[answers[0], answers[0]]), self.assertRaises(mc.Unread):
+            mc.publish(mc.REVIEW, self.head, mc.payload("waiting", [], "enforce", self.head), [run])
+
+    def test_only_the_conclusion_differs(self):
+        body = mc.payload("pass", [], "enforce", self.head)
+        self.assertTrue(mc.same(self.written(mc.REVIEW, body), body))
+        self.assertFalse(mc.same(self.written(mc.REVIEW, body, conclusion="stale"), body))
 
     def test_another_writer_of_the_same_name(self):
-        self.runs = [self.written(mc.REVIEW, mc.payload("pass", [], "enforce", self.head), external_id="job")]
-        self.assert_held("another check run")
+        """Then a fresh failing pair is newer than the other result. The next run does not write it again."""
+        old = mc.payload("pass", [], "enforce", self.head)
+        self.runs = [self.written(mc.REVIEW, old, id=1), self.written(mc.HELD, old, id=2), self.written(mc.REVIEW, old, id=3, external_id="job")]
+        self.evaluate()
+        self.assertEqual([(m, p.rsplit("/")[-1], b["conclusion"], b["output"]["title"]) for m, p, b in self.sent],
+                         [(m, p, "failure", f"blocked: {mc.OTHER_WRITER}") for m, p in (("POST", "check-runs"), ("PATCH", "1"), ("PATCH", "2"))])  # fmt: skip
+        failing = mc.payload("fail", [mc.OTHER_WRITER], "enforce", self.head)
+        self.runs = [self.written(mc.REVIEW, old, id=3, external_id="job"), self.written(mc.REVIEW, failing, id=4), self.written(mc.HELD, failing, id=5)]
+        self.evaluate()
+        self.assertEqual(self.sent, [])
+
+    def test_a_check_of_another_app_is_not_ours(self):
+        old = mc.payload("pass", [], "enforce", self.head)
+        self.runs = [self.written(name, old, external_id=ours, app={"id": 1}) for name in (mc.REVIEW, mc.HELD) for ours in ("job", mc.EXTERNAL_ID)]
+        self.runs.append(self.written("Clippy", old, external_id="job"))
+        self.assertEqual(self.evaluate(), {mc.REVIEW: "success", mc.HELD: "success"})
+
+    def test_a_crash_between_the_writes_leaves_no_false_pass(self):
+        for old, new in itertools.product(itertools.product(("pass", "fail", "waiting"), repeat=2), repeat=2):
+            shown = dict(zip((mc.REVIEW, mc.HELD), old))
+            results = dict(zip((mc.REVIEW, mc.HELD), ((state, []) for state in new)))
+            for name in mc.write_order(results)[:1]:  # the second write never happens
+                shown[name] = results[name][0]
+            if set(shown.values()) == {"pass"}:
+                self.assertTrue(new == ("pass", "pass"), (old, new))
+
+    def test_the_order_reaches_the_writes(self):
+        self.pr["labels"] = [{"name": mc.DECISION_LABEL}]
+        self.evaluate()
+        self.assertEqual([b["name"] for _, _, b in self.sent], [mc.HELD, mc.REVIEW])
+        self.pr["labels"], self.comments, self.pr["comments"] = [], [], 0
+        self.evaluate()
+        self.assertEqual([b["name"] for _, _, b in self.sent], [mc.REVIEW, mc.HELD])
 
     def test_same_head_in_another_pull_request(self):
-        real = self.get
-        twin = {**self.pr, "number": 6}
-        with mock.patch.object(self, "get", lambda path, what, pages=None: [self.pr, twin] if "/pulls?" in path else real(path, what, pages)):
-            self.assert_held("another open pull request")
+        self.rows = [{**self.pr, "number": 6}]
+        self.assert_held("another open pull request")
+
+    def test_a_fork_with_the_same_head(self):
+        own, fork = self.pr, {**self.pr, "number": 6, "user": {"id": 1}, "head": {**self.pr["head"], "repo": {"full_name": "x/rocky"}}}
+        self.rows = [fork]
+        self.assertEqual(self.evaluate(), {mc.REVIEW: "success", mc.HELD: "success"})
+        self.pr, self.rows = {**fork, "number": 5}, [{**own, "number": 6}]
+        self.assertEqual(self.evaluate(), {})
+        self.rows = []
+        self.assertEqual(self.evaluate()[mc.HELD], "failure")
 
 
 class Commands(unittest.TestCase):
@@ -432,6 +684,10 @@ class Commands(unittest.TestCase):
             self.assertEqual(self.run_main("pick", env={"EVENT_PR": number}, get=lambda *a, **k: rows), (0, want))
         self.assertEqual(self.run_main("pick", env={"EVENT_PR": SECRET}), (1, "::error::could not read the event\n"))
 
+    def test_a_failed_list_ends_green(self):
+        code, text = self.run_main("pick", env={"EVENT_PR": ""}, get=mock.Mock(side_effect=mc.Unread("x")))
+        self.assertEqual((code, text), (0, "::warning::could not read the open pull requests\nprs=[]\n"))
+
     def test_an_error_prints_fixed_words(self):
         def surprise(*args):
             raise ValueError(SECRET)
@@ -443,6 +699,14 @@ class Commands(unittest.TestCase):
         with mock.patch.object(subprocess, "run", return_value=done) as run:
             self.assertEqual(mc.get("p", "x", pages=""), [{"a": 1}, {"a": 2}])
         self.assertEqual(run.call_args[0][0][:4], ["gh", "api", "--method", "GET"])
+        self.assertIn("--paginate", run.call_args[0][0])
+        gone = subprocess.CompletedProcess([], 1, b'{"message": "Not Found", "status": "404"}', b"")
+        with mock.patch.object(subprocess, "run", return_value=gone), mock.patch.object(mc.time, "sleep"):
+            with self.assertRaises(mc.Missing):
+                mc.get("p", "x")
+            with self.assertRaises(mc.Unread) as caught:
+                mc.get("p", "x", pages="")
+            self.assertNotIsInstance(caught.exception, mc.Missing)
         for bad in (subprocess.CompletedProcess([], 1, b"", SECRET.encode()), subprocess.CompletedProcess([], 0, b"{", b""), subprocess.CompletedProcess([], 0, b"", b"")):
             with mock.patch.object(subprocess, "run", return_value=bad), mock.patch.object(mc.time, "sleep"), self.assertRaisesRegex(mc.Unread, "^the comments$"):
                 mc.get("p", "the comments", pages="")

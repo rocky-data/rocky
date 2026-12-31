@@ -254,13 +254,34 @@ Head <sha>
 ruling: none | <kind>
 ```
 
-- A record covers the head when it names it, or when the changed lines are the same as at the commit it names. `engine/CHANGELOG.md` is left out of that comparison.
+The rules for a record:
+
+- The newest record decides. A CLEAN line holds nothing but the verdict, `for <sha>`, `at <sha>` or `(head <sha>)`, and `· ruling: ...`. Any other text after CLEAN makes the record unclear, and the check waits.
+- A later comment by the maintainer with the word BLOCK, or with an empty `ruling:`, is an unclear record too. A new record clears it.
+- A record covers the head when it names it with all 40 characters. It also covers the head when the commit it names has the same change in the same place. A short SHA must fit exactly one commit of the PR.
+- `engine/CHANGELOG.md` is left out of that comparison while it stays a regular file and later commits only add lines to it.
+- Only the exact word `none` means no ruling. A ruling kind in any comment by the maintainer counts for the whole PR.
+
+The results:
+
 - With no covering record, `Review verdict` waits.
-- `Review verdict` passes with the note "not decided", and `Held for the maintainer` fails, when a record names a ruling kind, when the newest clean record has no `ruling: none`, for a Dependabot PR, and for a PR with the label `blocked-decision`.
-- A PR is also held when it changes a held path or a release version, comes from another account or a fork, or closes an issue with the label `blocked-decision`. `decide()` and the lists in `scripts/merge_checks/merge_checks.py` have every reason.
+- When a covering CLEAN record has a ruling kind or no `ruling: none`, `Review verdict` passes with the note "not decided" and `Held for the maintainer` fails.
+- A Dependabot PR without a record gets "not decided: not reviewed" and is held.
+- A PR is also held when it changes a held path or a release version, marks a breaking change in its title, comes from another account or a fork, has the label `blocked-decision`, or closes an issue with that label. `decide()` and the lists in `scripts/merge_checks/merge_checks.py` have every reason.
 - Every read that fails holds the PR. The note names the read.
 
-A new commit, a label, and an edited title or body have no trigger of their own. The timer picks them up. To refresh at once, run `gh workflow run merge-checks.yml -f pr=<number>`. To see both results without writing them, run `python3 -I scripts/merge_checks/merge_checks.py evaluate --pr <number>`.
+When a result refreshes:
+
+| At once | At the next run of the timer |
+|---|---|
+| a PR comment is created, edited or deleted | a new or reopened PR, a new commit |
+| a push to `main` | a label on the PR |
+| the label `blocked-decision` on an issue | an edited title or body |
+| `gh workflow run merge-checks.yml -f pr=<number>` | a review or an inline review comment |
+
+The timer is set to every 5 minutes. GitHub can start it late or skip it. After a change in the right column, start the workflow by hand.
+
+To see both results without writing them, run `python3 -I scripts/merge_checks/merge_checks.py evaluate --pr <number>`.
 
 `MODE` in `merge-checks.yml` is the switch. Set it to `enforce`, and see real conclusions on open PRs, before a ruleset requires the checks.
 
