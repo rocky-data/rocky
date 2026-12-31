@@ -593,6 +593,7 @@ class WholeRun(Scratch):
         self.links = [self.link(9)]
         self.links[0]["labels"]["totalCount"] = 101
         self.assert_held("could not read the linked issues")
+        self.links = []
         full, more = self.request("POST", "graphql", "x")
         with mock.patch.object(mc, "request", return_value=({**full, "errors": [SECRET]}, more)), self.assertRaises(mc.Unread):
             mc.linked(5)
