@@ -1505,8 +1505,8 @@ mod tests {
             ),
             // SQL that DuckDB rewrites into two statements.
             (
-                "PIVOT t ON label USING sum(id) GROUP BY amount",
-                "PIVOT t ON label USING max(id) GROUP BY amount",
+                "PIVOT t ON label USING sum(id)::BIGINT GROUP BY amount",
+                "PIVOT t ON label USING -max(id)::BIGINT GROUP BY amount",
             ),
             // Text that DuckDB compares without case.
             (
