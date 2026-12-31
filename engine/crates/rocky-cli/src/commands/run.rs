@@ -11609,8 +11609,9 @@ pub(super) fn parse_timestamp_cell(s: &str) -> Option<DateTime<Utc>> {
 
 /// Runs the null-rate check for every configured column of one table.
 ///
-/// `generate_null_rate_sql` returns one row per column, `(col, nulls,
-/// sampled)`, and the rate is computed per row. Every configured column gets
+/// `generate_null_rate_sql` returns one row per column, `(col,
+/// null_count, sampled)`, and the rate is computed per row. Every configured
+/// column gets
 /// exactly one result: a measurement, or a not-evaluated failure saying why
 /// (the SQL could not be generated, the query failed, or it returned no
 /// readable row for that column). Each of those used to be logged and
@@ -45014,6 +45015,74 @@ backend = "local"
             ir.skip_hash().is_some(),
             "a typed content-addressed IR canonicalises for the skip gate / reuse spine"
         );
+    }
+
+    /// The SQL, the skip hash, the recipe hash and the stored IR of a model
+    /// with a surrogate key. State stores and published snapshots hold these
+    /// hashes, so a new spelling of the key SQL must be a decision, not a side
+    /// effect (#3202).
+    #[test]
+    fn a_surrogate_key_model_keeps_its_sql_and_hashes() {
+        let content = "---toml\nname = \"orders\"\n[target]\ncatalog = \"c\"\n\
+                       schema = \"s\"\ntable = \"orders\"\n---\n\nSELECT * FROM s.raw\n";
+        let model =
+            rocky_core::models::parse_model_inline(content, Path::new("orders.sql"), None).unwrap();
+        let mut typed_models = indexmap::IndexMap::new();
+        typed_models.insert(
+            "orders".to_string(),
+            vec![rocky_compiler::types::TypedColumn {
+                name: "id".into(),
+                data_type: rocky_ir::RockyType::Int64,
+                nullable: false,
+            }],
+        );
+        let surrogate_keys = std::collections::HashMap::from([(
+            "orders".to_string(),
+            vec![rocky_core::models::SurrogateKeySpec {
+                name: "order_key".to_string(),
+                columns: vec!["order_id".to_string()],
+            }],
+        )]);
+        let duckdb = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
+        let sqlserver = rocky_sqlserver::dialect::SqlServerDialect::new();
+        let databricks = rocky_databricks::dialect::DatabricksSqlDialect;
+        let cases: [(&dyn rocky_core::traits::SqlDialect, &str, &str, &str); 3] = [
+            (
+                &duckdb,
+                "CAST(md5(cast(coalesce(cast(order_id as VARCHAR), '_dbt_utils_surrogate_key_null_') as VARCHAR)) AS VARCHAR)",
+                "f67e2b6ac733dd2b37dc00b83815e861f62ec765c3bf2954506914e94dc5376a",
+                "e62b0410855e0ffeb79428361a7223f5d215dcb7f995364d9581adcebb3fb1b5",
+            ),
+            (
+                &sqlserver,
+                "CAST(LOWER(CONVERT(VARCHAR(32), HASHBYTES('MD5', COALESCE(CAST(order_id AS VARCHAR(8000)), '_dbt_utils_surrogate_key_null_')), 2)) AS NVARCHAR(4000))",
+                "7882c60be4acf9961b04d3500ed57505d2067935782edbf86cd825923552fa89",
+                "283a4b5b3920e00a97710a68f0b116a0bf3ab4d21ad63e5fae2bd6457f5cc86d",
+            ),
+            (
+                &databricks,
+                "CAST(md5(cast(coalesce(cast(order_id as STRING), '_dbt_utils_surrogate_key_null_') as STRING)) AS STRING)",
+                "a820ebd6cbbf4010a2ee6407ddb05d26c2156e127e28f719ca27b237b0d54907",
+                "2dbcb37b2f3a4ed25e0d9e745f2d287724aab00efbdbf9e4a10ff0c12e805bac",
+            ),
+        ];
+        for (dialect, key, skip, recipe) in cases {
+            let ir =
+                super::typed_model_ir(&model, &typed_models, &surrogate_keys, dialect).unwrap();
+            assert_eq!(
+                ir.sql,
+                format!(
+                    "SELECT *, {key} AS order_key\nFROM (\nSELECT * FROM s.raw\n) AS __rocky_keyed"
+                )
+            );
+            assert_eq!(ir.skip_hash().unwrap().to_hex().as_str(), skip);
+            // The recipe hash covers the stored IR, byte for byte.
+            assert_eq!(ir.recipe_hash().to_hex().as_str(), recipe);
+            // The stored IR alone gives both hashes again.
+            let stored: rocky_ir::ModelIr = serde_json::from_str(&ir.canonical_json()).unwrap();
+            assert_eq!(stored.skip_hash(), ir.skip_hash());
+            assert_eq!(stored.recipe_hash(), ir.recipe_hash());
+        }
     }
 
     /// Write a `full_refresh` model with an explicit `(schema, table)` target.
