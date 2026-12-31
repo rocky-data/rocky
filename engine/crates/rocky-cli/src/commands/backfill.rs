@@ -743,6 +743,10 @@ fn order_closure(
     }
     let mut skipped = Vec::new();
     for &(tier, reader, producer) in &guesses {
+        // Ordered already, by a declared dependency or a stronger read.
+        if reaches(&depends_on, reader, producer) {
+            continue;
+        }
         // Two unbound reads of each other's table order neither model, as in
         // a run: the model names must not choose.
         let mutual = tier == 1 && guesses.contains(&(tier, producer, reader));
@@ -1372,13 +1376,13 @@ mod tests {
 
     /// #3385: two models write `orders`. Rocky picks the one of that name, but
     /// the search path may choose the other, so the reader counts for both. A
-    /// `depends_on` entry settles it.
+    /// `depends_on` entry does not change what the warehouse reads.
     #[test]
     fn blast_radius_includes_the_writer_a_name_tie_break_did_not_pick() {
         let target = |schema: &str, table: &str| {
             format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"{table}\"\n")
         };
-        for (declared, reached) in [("", true), ("depends_on = [\"orders\"]\n", false)] {
+        for declared in ["", "depends_on = [\"orders\"]\n"] {
             let reader = format!("{declared}{}", target("s", "reader"));
             let (_dir, compiled) = compile_models(&[
                 ("orders", "SELECT 1 AS id", &target("staging", "orders")),
@@ -1386,18 +1390,16 @@ mod tests {
                 ("fct", "SELECT id FROM reader", &target("marts", "orders")),
             ]);
             let of_fct = blast_radius_of(&compiled, "fct").unwrap().0;
-            assert_eq!(of_fct == ["reader"], reached, "{of_fct:?}");
-            if reached {
-                let order = order(&compiled, "orders");
-                assert_eq!(
-                    order.layers,
-                    vec![vec!["orders"], vec!["reader"], vec!["fct"]]
-                );
-                assert_eq!(
-                    order.skipped,
-                    vec![("reader".to_string(), "fct".to_string())]
-                );
-            }
+            assert_eq!(of_fct, ["reader"], "{declared}");
+            let order = order(&compiled, "orders");
+            assert_eq!(
+                order.layers,
+                vec![vec!["orders"], vec!["reader"], vec!["fct"]]
+            );
+            assert_eq!(
+                order.skipped,
+                vec![("reader".to_string(), "fct".to_string())]
+            );
         }
     }
 
@@ -1420,6 +1422,16 @@ mod tests {
                 ("b".to_string(), "a".to_string())
             ]
         );
+
+        // A declared dependency sets the order: only the other guess is out.
+        let after_b = format!("depends_on = [\"b\"]\n{}", target("staging"));
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT id FROM orders", &after_b),
+            ("b", "SELECT id FROM orders", &target("marts")),
+        ]);
+        let order = self::order(&compiled, "a");
+        assert_eq!(order.layers, vec![vec!["b"], vec!["a"]]);
+        assert_eq!(order.skipped, vec![("b".to_string(), "a".to_string())]);
     }
 
     /// #3385: a read of the reader's own table name may reach another model

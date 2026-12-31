@@ -456,8 +456,9 @@ impl<'a> BareReadIndex<'a> {
     /// `bound` (#3385): the other writers of a table of that name, in another
     /// schema. The search path decides, and Rocky cannot see it.
     ///
-    /// Empty when `bound` is an ephemeral model, which is inlined, or a model
-    /// the reader lists in `depends_on`, which settles the choice.
+    /// Empty when `bound` is an ephemeral model, which is inlined. A
+    /// `depends_on` entry orders the run and does not change the search path,
+    /// so it settles nothing here.
     pub(crate) fn other_writers(
         &self,
         read: &str,
@@ -465,11 +466,7 @@ impl<'a> BareReadIndex<'a> {
         bound: &BareBinding,
     ) -> Vec<&'a str> {
         let bound = match bound {
-            BareBinding::Model(m)
-                if self.ephemeral.contains(m.as_str()) || reader.config.depends_on.contains(m) =>
-            {
-                return Vec::new();
-            }
+            BareBinding::Model(m) if self.ephemeral.contains(m.as_str()) => return Vec::new(),
             BareBinding::Model(m) => Some(m.as_str()),
             BareBinding::External | BareBinding::Ambiguous(_) => None,
         };
