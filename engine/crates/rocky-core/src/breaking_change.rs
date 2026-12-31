@@ -1057,7 +1057,10 @@ fn column_selection_to_vec(sel: &ColumnSelection) -> Vec<String> {
 /// Whether a type change is narrowing: not proven to keep every value of the
 /// old type as the same value of the new type.
 ///
-/// The arms above the last one list every pair that can be safe. The last arm
+/// The arms above the last one list every pair that can be safe. A change to a
+/// `DecimalUnsized` is not one of them: its digits depend on the warehouse
+/// (#2356), so nothing shows that they are enough. A bare `DECIMAL` is
+/// `DECIMAL(18,3)` on DuckDB and rounds a `DECIMAL(10,4)`. The last arm
 /// is the answer for all other pairs. It names every variant on both sides
 /// and is not a `_`, so a new [`RockyType`] variant does not compile until it
 /// is placed here.
@@ -1079,16 +1082,6 @@ fn is_type_narrowing(old: &RockyType, new: &RockyType) -> bool {
                 }
                 // A malformed decimal has no known digits.
                 (None, _) | (_, None) => true,
-            }
-        }
-        // The precision of a `DecimalUnsized` is not claimed (#2356), so it
-        // is never too small. A known scale can be (#2398).
-        (Int32 | Int64, DecimalUnsized { .. }) => false,
-        (Decimal { .. } | DecimalUnsized { .. }, DecimalUnsized { scale: new_scale }) => {
-            match (old.decimal_scale(), new_scale) {
-                (Some(old_scale), Some(new_scale)) => *new_scale < old_scale,
-                (Some(_), None) => false,
-                (None, _) => true,
             }
         }
         (Array(old), Array(new)) => is_type_narrowing(old, new),
@@ -1157,11 +1150,10 @@ mod tests {
     };
     use std::sync::Arc;
 
-    /// #2356: a decimal with an unclaimed precision becoming sized (or an
-    /// integer) can lose values; a sized decimal becoming unsized cannot,
-    /// unless its known scale shrinks (#2398).
+    /// #2356: the digits of an unsized decimal are not known, so no change to
+    /// it or from it is proven to keep every value.
     #[test]
-    fn decimal_unsized_narrowing_is_one_way() {
+    fn decimal_unsized_is_narrowing_both_ways() {
         let unsized_decimal = |scale| RockyType::DecimalUnsized { scale };
         let sized = RockyType::Decimal {
             precision: 38,
@@ -1169,25 +1161,24 @@ mod tests {
         };
         assert!(is_type_narrowing(&unsized_decimal(Some(2)), &sized));
         assert!(is_type_narrowing(&unsized_decimal(None), &RockyType::Int64));
-        assert!(!is_type_narrowing(&sized, &unsized_decimal(Some(2))));
-        assert!(!is_type_narrowing(&sized, &unsized_decimal(Some(4))));
-        assert!(!is_type_narrowing(&sized, &unsized_decimal(None)));
+        assert!(is_type_narrowing(&sized, &unsized_decimal(Some(2))));
+        assert!(is_type_narrowing(&sized, &unsized_decimal(Some(4))));
+        assert!(is_type_narrowing(&sized, &unsized_decimal(None)));
         assert!(is_type_narrowing(
             &unsized_decimal(None),
             &RockyType::Float64
         ));
 
-        // A known scale that shrinks drops fraction digits.
         assert!(is_type_narrowing(&sized, &unsized_decimal(Some(1))));
         assert!(is_type_narrowing(
             &unsized_decimal(Some(4)),
             &unsized_decimal(Some(2))
         ));
-        assert!(!is_type_narrowing(
+        assert!(is_type_narrowing(
             &unsized_decimal(Some(2)),
             &unsized_decimal(Some(4))
         ));
-        assert!(!is_type_narrowing(
+        assert!(is_type_narrowing(
             &unsized_decimal(Some(2)),
             &unsized_decimal(None)
         ));
@@ -1260,11 +1251,11 @@ mod tests {
         let table: [(RockyType, &str); 17] = [
             // new:                          b i I f F d u S D T N b A M S V ?
             (Boolean,                       "= B B B B B B B B B B B B B B B B"),
-            (Int32,                         "B = s B s s s B B B B B B B B B B"),
-            (Int64,                         "B B = B B s s B B B B B B B B B B"),
+            (Int32,                         "B = s B s s B B B B B B B B B B B"),
+            (Int64,                         "B B = B B s B B B B B B B B B B B"),
             (Float32,                       "B B B = s B B B B B B B B B B B B"),
             (Float64,                       "B B B B = B B B B B B B B B B B B"),
-            (dec(38, 2),                    "B B B B B = s B B B B B B B B B B"),
+            (dec(38, 2),                    "B B B B B = B B B B B B B B B B B"),
             (unsized_dec(None),             "B B B B B B = B B B B B B B B B B"),
             (String,                        "B B B B B B B = B B B B B B B B B"),
             (Date,                          "B B B B B B B B = B B B B B B B B"),
@@ -1302,15 +1293,8 @@ mod tests {
             (Int32, dec(12, 2)),
             (Int64, dec(19, 0)),
             (Int64, dec(21, 2)),
-            (Int32, unsized_dec(Some(0))),
-            (Int64, unsized_dec(Some(2))),
             (dec(10, 2), dec(12, 2)),
             (dec(10, 2), dec(12, 4)),
-            (dec(10, 2), unsized_dec(None)),
-            (dec(10, 2), unsized_dec(Some(2))),
-            (dec(10, 2), unsized_dec(Some(3))),
-            (unsized_dec(Some(2)), unsized_dec(None)),
-            (unsized_dec(Some(2)), unsized_dec(Some(3))),
             (array(Int32), array(Int64)),
             (array(array(Int32)), array(array(Int64))),
             (array(dec(10, 2)), array(dec(12, 2))),
@@ -1339,7 +1323,14 @@ mod tests {
             (dec(10, 2), dec(11, 4)),
             (dec(10, 2), dec(9, 2)),
             (dec(10, 0), Int64),
+            (Int32, unsized_dec(Some(0))),
+            (Int64, unsized_dec(None)),
+            (dec(10, 2), unsized_dec(None)),
             (dec(10, 2), unsized_dec(Some(1))),
+            (dec(10, 2), unsized_dec(Some(2))),
+            (unsized_dec(Some(2)), unsized_dec(None)),
+            (unsized_dec(Some(2)), unsized_dec(Some(3))),
+            (array(dec(10, 2)), array(unsized_dec(Some(2)))),
             (dec(10, 2), Float64),
             (unsized_dec(None), unsized_dec(Some(2))),
             (unsized_dec(Some(0)), Int64),
@@ -1384,8 +1375,10 @@ mod tests {
     }
 
     /// For known scalar types, a change is safe exactly when the old type is
-    /// assignable to the new one. The two exceptions are pairs that
-    /// `is_assignable` accepts and that do not keep every value unchanged.
+    /// assignable to the new one. The exceptions are pairs that
+    /// `is_assignable` accepts and that are not proven to keep every value:
+    /// `Int64` to `Float64`, `TimestampNtz` to `Timestamp`, and a change to a
+    /// decimal of unknown precision.
     #[test]
     fn type_narrowing_is_the_opposite_of_assignable_for_scalars() {
         use RockyType::*;
@@ -1414,7 +1407,10 @@ mod tests {
         ];
         for old in &scalars {
             for new in &scalars {
-                let exception = matches!((old, new), (Int64, Float64) | (TimestampNtz, Timestamp));
+                let exception = matches!((old, new), (Int64, Float64) | (TimestampNtz, Timestamp))
+                    || (old != new
+                        && matches!(new, DecimalUnsized { .. })
+                        && is_assignable(old, new));
                 assert_eq!(
                     is_type_narrowing(old, new) == is_assignable(old, new),
                     exception,

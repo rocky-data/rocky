@@ -87,15 +87,15 @@ These are all the safe changes:
 
 | Old type | New type |
 |----------|----------|
-| `Int32` | `Int64`, `Float64`, a decimal with 10 or more integer digits, or a decimal of unknown precision |
-| `Int64` | a decimal with 19 or more integer digits, or a decimal of unknown precision |
+| `Int32` | `Int64`, `Float64`, or a decimal with 10 or more integer digits |
+| `Int64` | a decimal with 19 or more integer digits |
 | `Float32` | `Float64` |
 | decimal | a decimal with no fewer integer digits and no smaller scale |
-| decimal | a decimal of unknown precision, when its scale is unknown or not smaller |
-| decimal of unknown precision, known scale | a decimal of unknown precision, when its scale is unknown or not smaller |
 | `Array`, `Map` or `Struct` | the same kind of type, when each inner type is equal or changes safely |
 
 The integer digits of `DECIMAL(p,s)` are `p - s`. So `DECIMAL(10,2)` to `DECIMAL(12,2)` is safe, and `DECIMAL(10,2)` to `DECIMAL(10,4)` is not: it goes from 8 integer digits to 6. A `Struct` must also keep its field names, their order and their nullability.
+
+A decimal of unknown precision is a plain `DECIMAL`, or a result such as a `SUM` over decimals. Its digits depend on the warehouse. So no change to it is safe: a plain `DECIMAL` is `DECIMAL(18,3)` on DuckDB, and it rounds a value of type `DECIMAL(10,4)`.
 
 Engine 1.99.0 and older raised `W031` for the changes below. They now raise `E031`:
 
@@ -108,13 +108,13 @@ Engine 1.99.0 and older raised `W031` for the changes below. They now raise `E03
 | a number | `Boolean`, `Date`, `Timestamp`, `TimestampNtz` or `Binary` |
 | `Int32` | `Float32` |
 | `Int64` | `Float64` |
-| `Int32` or `Int64` | a decimal with too few integer digits |
+| `Int32` or `Int64` | a decimal with too few integer digits, or a decimal of unknown precision |
 | `Float32` | `Int32` or `Int64` |
 | `Float32` or `Float64` | any decimal |
 | decimal of known precision | `Int32`, `Int64`, `Float32` or `Float64` |
 | decimal of unknown precision | `Float64` |
 | decimal of known precision | a decimal with the same or more precision, but fewer integer digits |
-| decimal of unknown precision and scale | a decimal of unknown precision and known scale |
+| any decimal | a different decimal of unknown precision (a smaller scale raised `E031` already) |
 | `String` | `Binary`, or any decimal |
 | `Date` | `Timestamp`, `TimestampNtz`, `Boolean`, a number or `Binary` |
 | `Timestamp` | `TimestampNtz`, `Boolean`, a number or `Binary` |
