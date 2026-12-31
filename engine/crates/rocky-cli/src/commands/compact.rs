@@ -2396,6 +2396,27 @@ effect = "deny"
         }
     }
 
+    /// The checksum query quotes the column names, so a reserved word and a
+    /// mixed-case name both hash.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn hash_table_reads_a_column_named_with_a_reserved_word() {
+        let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+        adapter
+            .execute_statement("CREATE TABLE main.t AS SELECT 1 AS \"order\", 2 AS \"Name\"")
+            .await
+            .unwrap();
+        let table = TableRef {
+            catalog: String::new(),
+            schema: "main".into(),
+            table: "t".into(),
+        };
+        let columns = ["order".to_string(), "Name".to_string()];
+        let checksums = hash_table(&adapter, &table, &columns).await.unwrap();
+        assert_eq!(checksums.len(), 1);
+        assert_eq!(checksums[0].row_count, 1);
+    }
+
     /// E2E test for `compute_measure_dedup` against an ephemeral DuckDB.
     ///
     /// Sets up a temp database with three tables — two identical

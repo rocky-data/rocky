@@ -1082,6 +1082,9 @@ mod tests {
         assert!(sql.contains("'email' AS col"));
         assert!(sql.contains("'customer_id' AS col"));
         assert!(sql.contains("UNION ALL"));
+        // BigQuery reserves `nulls`, so the count takes another name.
+        assert_eq!(sql.matches(" AS null_count").count(), 2);
+        assert!(!sql.contains(" AS nulls"));
     }
 
     #[test]

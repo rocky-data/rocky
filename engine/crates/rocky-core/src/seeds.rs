@@ -1043,7 +1043,7 @@ post_hook = ["ANALYZE main.seeds.dim_date"]
             generate_insert_sql(&seed, &TestDialect, "cat", "sch", &schema, Some(2)).unwrap();
 
         assert_eq!(stmts.len(), 2);
-        assert!(stmts[0].contains("INSERT INTO cat.sch.users"));
+        assert!(stmts[0].contains("INSERT INTO cat.sch.users (\"id\", \"name\")"));
         assert!(stmts[0].contains("(1, 'Alice')"));
         assert!(stmts[0].contains("(2, 'Bob')"));
         assert!(stmts[1].contains("(3, 'Carol')"));

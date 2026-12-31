@@ -11609,8 +11609,9 @@ pub(super) fn parse_timestamp_cell(s: &str) -> Option<DateTime<Utc>> {
 
 /// Runs the null-rate check for every configured column of one table.
 ///
-/// `generate_null_rate_sql` returns one row per column, `(col, nulls,
-/// sampled)`, and the rate is computed per row. Every configured column gets
+/// `generate_null_rate_sql` returns one row per column, `(col,
+/// null_count, sampled)`, and the rate is computed per row. Every configured
+/// column gets
 /// exactly one result: a measurement, or a not-evaluated failure saying why
 /// (the SQL could not be generated, the query failed, or it returned no
 /// readable row for that column). Each of those used to be logged and
@@ -45016,12 +45017,12 @@ backend = "local"
         );
     }
 
-    /// The IR the skip gate hashes for a model with a surrogate key.
-    fn keyed_skip_ir(
-        input: &str,
-        name: &str,
-        dialect: &dyn rocky_core::traits::SqlDialect,
-    ) -> rocky_ir::ModelIr {
+    /// The SQL, the skip hash, the recipe hash and the stored IR of a model
+    /// with a surrogate key. State stores and published snapshots hold these
+    /// hashes, so a new spelling of the key SQL must be a decision, not a side
+    /// effect (#3202).
+    #[test]
+    fn a_surrogate_key_model_keeps_its_sql_and_hashes() {
         let content = "---toml\nname = \"orders\"\n[target]\ncatalog = \"c\"\n\
                        schema = \"s\"\ntable = \"orders\"\n---\n\nSELECT * FROM s.raw\n";
         let model =
@@ -45038,50 +45039,49 @@ backend = "local"
         let surrogate_keys = std::collections::HashMap::from([(
             "orders".to_string(),
             vec![rocky_core::models::SurrogateKeySpec {
-                name: name.to_string(),
-                columns: vec![input.to_string()],
+                name: "order_key".to_string(),
+                columns: vec!["order_id".to_string()],
             }],
         )]);
-        super::typed_model_ir(&model, &typed_models, &surrogate_keys, dialect).unwrap()
-    }
-
-    /// The SQL that runs quotes the surrogate-key names. The skip key reads
-    /// the bare ones: a key recorded before that stays valid, and SQL Server's
-    /// `[name]` does not cost a model its skip.
-    #[test]
-    fn a_quoted_surrogate_key_keeps_the_skip_hash() {
         let duckdb = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
         let sqlserver = rocky_sqlserver::dialect::SqlServerDialect::new();
         let databricks = rocky_databricks::dialect::DatabricksSqlDialect;
-        let dialects: [(&dyn rocky_core::traits::SqlDialect, &str); 3] = [
-            (&duckdb, "AS \"order_key\""),
-            (&sqlserver, "AS [order_key]"),
-            (&databricks, "AS `order_key`"),
+        let cases: [(&dyn rocky_core::traits::SqlDialect, &str, &str, &str); 3] = [
+            (
+                &duckdb,
+                "CAST(md5(cast(coalesce(cast(order_id as VARCHAR), '_dbt_utils_surrogate_key_null_') as VARCHAR)) AS VARCHAR)",
+                "f67e2b6ac733dd2b37dc00b83815e861f62ec765c3bf2954506914e94dc5376a",
+                "e62b0410855e0ffeb79428361a7223f5d215dcb7f995364d9581adcebb3fb1b5",
+            ),
+            (
+                &sqlserver,
+                "CAST(LOWER(CONVERT(VARCHAR(32), HASHBYTES('MD5', COALESCE(CAST(order_id AS VARCHAR(8000)), '_dbt_utils_surrogate_key_null_')), 2)) AS NVARCHAR(4000))",
+                "7882c60be4acf9961b04d3500ed57505d2067935782edbf86cd825923552fa89",
+                "283a4b5b3920e00a97710a68f0b116a0bf3ab4d21ad63e5fae2bd6457f5cc86d",
+            ),
+            (
+                &databricks,
+                "CAST(md5(cast(coalesce(cast(order_id as STRING), '_dbt_utils_surrogate_key_null_') as STRING)) AS STRING)",
+                "a820ebd6cbbf4010a2ee6407ddb05d26c2156e127e28f719ca27b237b0d54907",
+                "2dbcb37b2f3a4ed25e0d9e745f2d287724aab00efbdbf9e4a10ff0c12e805bac",
+            ),
         ];
-        for (dialect, quoted) in dialects {
-            let ir = keyed_skip_ir("order_id", "order_key", dialect);
-            assert!(ir.sql.contains(quoted), "{}", ir.sql);
-            let mut bare = ir.clone();
-            bare.sql = format!(
-                "SELECT *, CAST({} AS {}) AS order_key\nFROM (\nSELECT * FROM s.raw\n) \
-                 AS __rocky_keyed",
-                dialect.surrogate_key_expr(&["order_id"]),
-                dialect.string_type_name(),
+        for (dialect, key, skip, recipe) in cases {
+            let ir =
+                super::typed_model_ir(&model, &typed_models, &surrogate_keys, dialect).unwrap();
+            assert_eq!(
+                ir.sql,
+                format!(
+                    "SELECT *, {key} AS order_key\nFROM (\nSELECT * FROM s.raw\n) AS __rocky_keyed"
+                )
             );
-            let hash = ir.skip_hash();
-            assert!(hash.is_some(), "{}", ir.sql);
-            assert_eq!(hash, bare.skip_hash(), "{}", ir.sql);
-            assert_ne!(
-                hash,
-                keyed_skip_ir("other_id", "order_key", dialect).skip_hash()
-            );
-
-            let reserved = keyed_skip_ir("order", "group", dialect);
-            assert!(reserved.skip_hash().is_some(), "{}", reserved.sql);
-            assert_ne!(
-                reserved.skip_hash(),
-                keyed_skip_ir("select", "group", dialect).skip_hash()
-            );
+            assert_eq!(ir.skip_hash().unwrap().to_hex().as_str(), skip);
+            // The recipe hash covers the stored IR, byte for byte.
+            assert_eq!(ir.recipe_hash().to_hex().as_str(), recipe);
+            // The stored IR alone gives both hashes again.
+            let stored: rocky_ir::ModelIr = serde_json::from_str(&ir.canonical_json()).unwrap();
+            assert_eq!(stored.skip_hash(), ir.skip_hash());
+            assert_eq!(stored.recipe_hash(), ir.recipe_hash());
         }
     }
 

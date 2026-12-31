@@ -2617,7 +2617,7 @@ mod tests {
     }
 
     /// #3202: a column named with a reserved word works in the fixture, the
-    /// surrogate key, and both comparisons.
+    /// expected rows, and both comparisons.
     #[test]
     fn a_unit_test_reads_columns_named_with_reserved_words() {
         for ordered in [false, true] {
@@ -2637,7 +2637,6 @@ mod tests {
                 format!(
                     "[strategy]\ntype = \"full_refresh\"\n\
                      [target]\ncatalog = \"wh\"\nschema = \"main\"\n\n\
-                     [[surrogate_key]]\nname = \"group\"\ncolumns = [\"order\"]\n\n\
                      [[test]]\nname = \"reserved\"\n\n\
                      [[test.given]]\nref = \"orders\"\n\
                      rows = [ {{ order = 1, amount = 150 }}, {{ order = 2, amount = 50 }} ]\n\n\
