@@ -53,6 +53,11 @@
 //!    access like `struct_col.field`, an unknown qualifier) or more than one ⇒
 //!    build. A reference is never silently dropped.
 //!
+//!    A column can also hide in a function's name: `email.upper()` is
+//!    `upper(email)` on DuckDB. [`crate::dot_calls`] rewrites that form before
+//!    the walk. Where it cannot tell a column from a schema, the name is added
+//!    to every source, so the set can only be too large.
+//!
 //! 4. **Every source contributes at least one column.** A source read only for
 //!    its row cardinality (`COUNT(*)`, a cross join) names no column, so
 //!    per-column value hashing cannot detect a row add/remove against it ⇒ build.
@@ -70,6 +75,7 @@ use sqlparser::ast::{
     Visit, Visitor,
 };
 
+use crate::dot_calls::expand_dot_calls;
 use crate::lineage_complete::lineage_is_provably_complete;
 use crate::parser::parse_single_statement_with;
 
@@ -148,9 +154,16 @@ pub fn consumed_columns(sql: &str, dialect: ParseDialect) -> ConsumedColumns {
 
     // Re-parse. Guaranteed to succeed and to match this shape (gate 1 just
     // parsed and validated it); any surprise still fails closed.
-    let Ok(statement) = parse_single_statement_with(sql, dialect) else {
+    let Ok(mut statement) = parse_single_statement_with(sql, dialect) else {
         return ForceBuild(R::NotProvablyComplete);
     };
+    // `email.upper()` is `upper(email)` on DuckDB: read it in that form, so the
+    // walk sees the column (#3372).
+    let dot_calls = expand_dot_calls(&mut statement, dialect);
+    if dot_calls.reads_relation {
+        // `c.to_json()` can read the whole row of `c`.
+        return ForceBuild(R::Wildcard);
+    }
     let Statement::Query(query) = &statement else {
         return ForceBuild(R::NotProvablyComplete);
     };
@@ -181,13 +194,21 @@ pub fn consumed_columns(sql: &str, dialect: ParseDialect) -> ConsumedColumns {
     if let Some(reason) = visitor.force_build {
         return ForceBuild(reason);
     }
-    let consumed = visitor.consumed;
+    let mut consumed = visitor.consumed;
 
     // Gate 4: every source must contribute at least one consumed column.
     for source in &sources {
         if !consumed.contains_key(&source.key) {
             return ForceBuild(R::EmptyConsumedSet);
         }
+    }
+
+    // `q` in `q.f(x)` is a column of some source, or a schema. Added to every
+    // source, and after gate 4, because it may be no column at all. A schema
+    // name matches no producer column: a skip then has no baseline and builds,
+    // and an import check finds no change to report.
+    for columns in consumed.values_mut() {
+        columns.extend(dot_calls.unsure.iter().cloned());
     }
 
     ConsumedColumns::Complete(consumed)
@@ -412,6 +433,72 @@ impl Visitor for ConsumedVisitor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3372: DuckDB's `email.upper()` reads `email`, in every clause.
+    #[test]
+    fn a_dot_call_reads_its_receiver() {
+        for sql in [
+            "SELECT id, email.upper() AS e FROM p.marts.customers",
+            "SELECT id, c.email.upper() AS e FROM p.marts.customers c",
+            "SELECT id FROM p.marts.customers WHERE email.length() > 3",
+            "SELECT id FROM p.marts.customers c WHERE c.email.length() > 3",
+            "SELECT id, email.trim().upper() AS e FROM p.marts.customers",
+            // A macro, which Rocky cannot tell from a function in a schema.
+            "SELECT id, email.my_macro() AS e FROM p.marts.customers",
+            "SELECT id FROM p.marts.customers WHERE email.my_macro(id)",
+        ] {
+            assert_eq!(complete_union(sql), names(&["email", "id"]), "{sql}");
+        }
+    }
+
+    /// #3372: a call on a relation's name reads its whole row.
+    #[test]
+    fn a_dot_call_on_a_relation_forces_a_build() {
+        assert_eq!(
+            consumed_columns(
+                "SELECT c.id, c.to_json() AS j FROM p.marts.customers c",
+                ParseDialect::UNTARGETED
+            ),
+            ConsumedColumns::ForceBuild(ForceBuildReason::Wildcard)
+        );
+    }
+
+    /// #3372: a schema-qualified call still reads its arguments. The schema's
+    /// name is added where dot calls exist, because it may be a column, and it
+    /// does not make a source with no column read look read.
+    #[test]
+    fn a_schema_qualified_call_reads_its_arguments() {
+        let sql = "SELECT my_schema.my_function(email) AS e FROM p.marts.customers";
+        let no_dot_calls = ParseDialect {
+            dot_calls: false,
+            ..ParseDialect::UNTARGETED
+        };
+        let ConsumedColumns::Complete(read) = consumed_columns(sql, no_dot_calls) else {
+            panic!("not complete");
+        };
+        assert_eq!(read["p.marts.customers"], names(&["email"]));
+        assert_eq!(complete_union(sql), names(&["email", "my_schema"]));
+        assert_eq!(
+            complete_union("SELECT main.upper(email) AS e FROM p.marts.customers"),
+            names(&["email"])
+        );
+        // One column per source, and the join stays attributable.
+        assert_eq!(
+            complete_union("SELECT my_schema.f(a.x) AS e FROM s.a JOIN s.b ON a.id = b.id"),
+            names(&["id", "my_schema", "x"])
+        );
+        assert_eq!(
+            consumed_columns(
+                "SELECT my_schema.f() AS e FROM p.marts.customers",
+                ParseDialect::UNTARGETED
+            ),
+            ConsumedColumns::ForceBuild(ForceBuildReason::EmptyConsumedSet)
+        );
+    }
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
 
     /// Asserts `sql` is proven complete and returns the flattened consumed-column
     /// set (union across sources), lowercased.

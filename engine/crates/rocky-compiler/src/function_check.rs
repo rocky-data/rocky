@@ -129,7 +129,8 @@ macro_rules! function_list {
     };
 }
 
-function_list!(DUCKDB_FUNCTIONS, "data/duckdb_functions.txt");
+static DUCKDB_FUNCTIONS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| load(rocky_sql::dot_calls::DUCKDB_FUNCTIONS_TEXT));
 function_list!(POSTGRES_FUNCTIONS, "data/functions/postgres_functions.txt");
 function_list!(
     SNOWFLAKE_FUNCTIONS,
@@ -1333,7 +1334,7 @@ mod tests {
             .collect();
         assert!(
             missing.is_empty(),
-            "regenerate data/duckdb_functions.txt; missing: {missing:?}"
+            "regenerate rocky-sql/src/data/duckdb_functions.txt; missing: {missing:?}"
         );
     }
     /// The list follows the 2.0.1 autoload table, both ways: names 2.0.1 added

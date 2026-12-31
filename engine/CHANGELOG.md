@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **compile, lineage, run:** DuckDB's `email.upper()` now counts as a read of `email`, as `upper(email)` does (#3372). Before, Rocky took `email` for a schema name, so the import check did not report `E030` when a producer dropped that column, `rocky lineage` showed no source, and the column-level skip did not compare the column. Where Rocky cannot tell a column from a schema, as in `email.my_macro()`, the checks count it as a possible read, and lineage marks the model as incomplete when the call has no other column. A schema-qualified call such as `my_schema.my_function(email)` keeps its lineage and import checks. Only DuckDB, or a warehouse Rocky does not know, is read this way.
+
 ## [1.99.0] — 2026-12-30
 
 ### Added
