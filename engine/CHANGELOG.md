@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **compile, lineage, run:** DuckDB's `email.upper()` now counts as a read of `email`, as `upper(email)` does (#3372). Before, Rocky took `email` for a schema name, so the import check did not report `E030` when a producer dropped that column, `rocky lineage` showed no source, and the column-level skip did not compare the column. DuckDB also writes a function in a schema this way, and Rocky cannot always tell the two apart. For a call such as `my_schema.my_function(email)`, `email.my_macro(id)` or `my_struct.field.upper()`, three things change. Lineage keeps the sources of the arguments and marks the model as incomplete (`unattributed_column`). The import check counts the first name as a possible read. The column-level skip builds the model, unless its upstream has a column with that name to compare. This applies to DuckDB, to a model with DuckDB among its targets, and to a warehouse Rocky does not know. Other warehouses are read as before.
+- **history:** `rocky history --model <name>` no longer prints a status with extra quotes, such as `"\"success\""` (#3373). It now prints `success` or `failed`, as the `models` list of `rocky history` does. This covers the table, the JSON, `GET /api/v1/models/{name}/history` and the MCP `history` tool. The VS Code run marker above a model now shows a success or a failure. The status of a whole run is unchanged (`Success`, `PartialFailure`, `Failure`).
 
 ## [1.99.0] — 2026-12-30
 

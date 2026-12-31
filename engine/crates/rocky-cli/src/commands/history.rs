@@ -410,7 +410,7 @@ pub fn model_history_output(
             finished_at: Some(e.finished_at),
             duration_ms: e.duration_ms,
             rows_affected: e.rows_affected,
-            status: format!("{:?}", e.status),
+            status: e.status.clone(),
             sql_hash: e.sql_hash.clone(),
             target: e.output_target.as_ref().map(RecordedTarget::full_name),
             stored_bytes: e.stored_bytes.map(|s| s.bytes),

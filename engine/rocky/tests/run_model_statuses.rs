@@ -523,6 +523,41 @@ fn bare_name_cycle_is_skipped_with_a_warning_under_fail_fast() {
     assert_eq!(built(&v), ["orders", "stg_orders"], "{}", describe(&out));
 }
 
+/// `history --model` spells a model's status as `history` does, with no inner
+/// quotes, for a built and for a failed model (#3373).
+#[test]
+fn model_history_spells_a_status_like_the_run_history() {
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path(), CONTAIN, BROKEN_STATUS_COUNTS);
+    let run = rocky(dir.path(), &["--output", "json", "run"]);
+    assert!(!run.status.success(), "{}", describe(&run));
+
+    let history = json(&rocky(dir.path(), &["--output", "json", "history"]));
+    let in_run = history["runs"][0]["models"].as_array().unwrap();
+
+    for (model, status) in [("stg_orders", "success"), ("status_counts", "failed")] {
+        let recorded = in_run
+            .iter()
+            .find(|m| m["model_name"] == model)
+            .unwrap_or_else(|| panic!("{model} missing from {history}"));
+        assert_eq!(recorded["status"], status, "{history}");
+
+        let args = ["history", "--model", model, "--output"];
+        let out = json(&rocky(dir.path(), &[&args[..], &["json"]].concat()));
+        assert_eq!(out["count"], 1, "{out}");
+        assert_eq!(out["executions"][0]["status"], status, "{out}");
+
+        let table = rocky(dir.path(), &[&args[..], &["table"]].concat());
+        let text = String::from_utf8_lossy(&table.stdout);
+        assert!(
+            text.split_whitespace().any(|cell| cell == status),
+            "no `{status}` cell\n{}",
+            describe(&table)
+        );
+        assert!(!text.contains('"'), "{}", describe(&table));
+    }
+}
+
 #[test]
 fn retry_failed_reruns_only_failed_and_unbuilt_models() {
     let dir = tempfile::tempdir().unwrap();
