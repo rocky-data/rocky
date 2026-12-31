@@ -166,7 +166,7 @@ class BreakingChange56(BaseModel):
     model: str
     narrowing: bool
     """
-    `true` when the new type cannot represent every value of the old type (Int64 → Int32, Decimal precision shrink, Timestamp → Date).
+    `true` when the new type is not proven to keep every value of the old type unchanged (Int64 → Int32, fewer Decimal integer digits, any type → String, an undetermined type on either side).
     """
     new_type: str
     old_type: str

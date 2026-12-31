@@ -8005,15 +8005,10 @@ adapter = "default"
         );
     }
 
-    /// 🔴 BLOCKER 2 (end-to-end): a real breaking-change block via the bare verb
-    /// returns a non-zero exit (Err) AND routes through the typed
-    /// `PromoteBlockedByBreakingChanges` — the branch that emits the stdout JSON
-    /// (asserted content-wise by `breaking_block_output_preserves_stdout_contract`
-    /// and byte-wise end-to-end by the semantic-breaking-change POC). Pre-fix
-    /// this block `?`-swallowed into a stderr-only error with no stdout JSON.
-    #[tokio::test]
+    /// The bare `rocky branch promote`, without `--allow-breaking`, of a branch
+    /// that changes one model from `base_sql` (committed) to `head_sql`.
     #[allow(clippy::await_holding_lock)]
-    async fn bare_promote_breaking_block_errors_and_routes_stdout_json() {
+    async fn bare_promote_of_edit(base_sql: &str, head_sql: &str) -> anyhow::Result<()> {
         use rocky_core::config::PolicyPrincipal;
 
         let tmp = TempDir::new().unwrap();
@@ -8060,14 +8055,13 @@ auto_create_schemas = true
         )
         .unwrap();
 
-        // Base commit: the model carries columns (id, amount).
         write_transformation_model(
             &models_dir,
             "fct_orders",
             "warehouse",
             "marts",
             "fct_orders",
-            "SELECT 1 AS id, 2 AS amount",
+            base_sql,
         );
         for git_args in [
             ["add", "-A"].as_slice(),
@@ -8080,15 +8074,14 @@ auto_create_schemas = true
                 .expect("git commit");
             assert!(status.success(), "git {git_args:?} failed");
         }
-        // Working tree drops `amount` → a `column_dropped` = Breaking finding.
-        std::fs::write(models_dir.join("fct_orders.sql"), "SELECT 1 AS id").unwrap();
+        std::fs::write(models_dir.join("fct_orders.sql"), head_sql).unwrap();
 
         run_branch_create(&state_path, "fix", None, false).unwrap();
 
         let _cwd_guard = cwd_lock();
         let saved_cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(dir).unwrap();
-        // base_ref = HEAD (the committed 2-column model); working tree is 1-column.
+        // base_ref = HEAD (the committed model); the working tree has the edit.
         let result = run_branch_promote(
             dir,
             &state_path,
@@ -8107,6 +8100,19 @@ auto_create_schemas = true
         )
         .await;
         std::env::set_current_dir(saved_cwd).unwrap();
+        result
+    }
+
+    /// 🔴 BLOCKER 2 (end-to-end): a real breaking-change block via the bare verb
+    /// returns a non-zero exit (Err) AND routes through the typed
+    /// `PromoteBlockedByBreakingChanges` — the branch that emits the stdout JSON
+    /// (asserted content-wise by `breaking_block_output_preserves_stdout_contract`
+    /// and byte-wise end-to-end by the semantic-breaking-change POC). Pre-fix
+    /// this block `?`-swallowed into a stderr-only error with no stdout JSON.
+    #[tokio::test]
+    async fn bare_promote_breaking_block_errors_and_routes_stdout_json() {
+        // Drops `amount`: a `column_dropped` = Breaking finding.
+        let result = bare_promote_of_edit("SELECT 1 AS id, 2 AS amount", "SELECT 1 AS id").await;
 
         let err =
             result.expect_err("a breaking-change block must fail the bare promote (non-zero exit)");
@@ -8115,6 +8121,49 @@ auto_create_schemas = true
                 .is_some(),
             "the block must route through PromoteBlockedByBreakingChanges (the stdout-JSON branch), \
              got: {err}"
+        );
+    }
+
+    /// A type change that does not keep every value refuses the promote
+    /// without `--allow-breaking`. A widening passes the gate: what stops it
+    /// here, if anything, is not a breaking change.
+    #[tokio::test]
+    async fn bare_promote_refuses_a_narrowed_decimal() {
+        use rocky_core::breaking_change::BreakingChange;
+
+        let base = "SELECT CAST(1 AS DECIMAL(10,2)) AS amount";
+        let blocked = |result: anyhow::Result<()>| {
+            result.err().and_then(|e| {
+                e.downcast::<crate::commands::plan::PromoteBlockedByBreakingChanges>()
+                    .ok()
+            })
+        };
+
+        let refused =
+            blocked(bare_promote_of_edit(base, "SELECT CAST(1 AS BIGINT) AS amount").await)
+                .expect("DECIMAL(10,2) to INT64 must refuse the promote");
+        let breaking: Vec<_> = refused
+            .findings
+            .iter()
+            .filter(|f| f.is_breaking())
+            .collect();
+        assert!(
+            matches!(
+                breaking.as_slice(),
+                [finding] if matches!(
+                    &finding.change,
+                    BreakingChange::ColumnTypeChanged { old_type, new_type, narrowing: true, .. }
+                        if old_type == "DECIMAL(10,2)" && new_type == "INT64"
+                )
+            ),
+            "{:?}",
+            refused.findings
+        );
+
+        let widened = bare_promote_of_edit(base, "SELECT CAST(1 AS DECIMAL(12,2)) AS amount").await;
+        assert!(
+            blocked(widened).is_none(),
+            "a wider decimal is not a breaking change"
         );
     }
 

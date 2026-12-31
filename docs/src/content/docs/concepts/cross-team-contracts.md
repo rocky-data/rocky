@@ -1,11 +1,11 @@
 ---
 title: Cross-team contracts
-description: Fail the consumer's build when the producing team drops or narrows a column the consumer reads.
+description: Fail the consumer's build when the producing team drops a column the consumer reads, or changes its type unsafely.
 sidebar:
   order: 9
 ---
 
-When one team's models read another team's tables, a dropped or narrowed column breaks the reader, usually at run time in production. Cross-team contracts move the failure to **compile time on the consumer's side**: `rocky compile` fails when an upstream project changes a column the downstream project reads.
+When one team's models read another team's tables, a dropped column or an unsafe type change breaks the reader, usually at run time in production. Cross-team contracts move the failure to **compile time on the consumer's side**: `rocky compile` fails when an upstream project changes a column the downstream project reads.
 
 The two projects stay independent: no shared repository, no shared state, no run-time coupling. The consumer commits a vendored copy of the producer's snapshot file and diffs it.
 
@@ -68,14 +68,67 @@ The two projects stay independent: no shared repository, no shared state, no run
 | Code | Producer change | Severity | Fires when the consumer… |
 |------|-----------------|----------|--------------------------|
 | `E030` | column dropped | error | references the column |
-| `E031` | column type narrowed | error | references the column |
+| `E031` | column type changed, and the change is not in the [safe list](#type-changes-e031-and-w031) | error | references the column |
 | `E032` | column went nullable → NOT NULL | error | references the column |
-| `W031` | column type widened | warning | references the column |
+| `W031` | column type changed, and the change is in the safe list | warning | references the column |
 | `W030` | column added | info | reads the producer via `SELECT *` |
 | `E033` | snapshot drifted from a concrete `pin` | error | always (whole-project tripwire) |
 | `E034` | snapshot is a newer format than this build | error | always (fail closed) |
 
 A consumer that selects columns by name is unaffected by changes to columns it does not read. A consumer that uses `SELECT *` cannot list its columns, so Rocky flags every relevant change. It over-reports rather than let a breaking change through.
+
+## Type changes: `E031` and `W031`
+
+Rocky treats a type change as safe only when every value of the old type is a value of the new type, unchanged. A safe change raises `W031`. Every other change raises `E031`.
+
+These are all the safe changes:
+
+| Old type | New type |
+|----------|----------|
+| `Int32` | `Int64`, `Float64`, a decimal with 10 or more integer digits, or a decimal of unknown precision |
+| `Int64` | a decimal with 19 or more integer digits, or a decimal of unknown precision |
+| `Float32` | `Float64` |
+| decimal | a decimal with no fewer integer digits and no smaller scale |
+| decimal | a decimal of unknown precision, when its scale is unknown or not smaller |
+| decimal of unknown precision, known scale | a decimal of unknown precision, when its scale is unknown or not smaller |
+| `Array`, `Map` or `Struct` | the same kind of type, when each inner type is equal or changes safely |
+
+The integer digits of `DECIMAL(p,s)` are `p - s`. So `DECIMAL(10,2)` to `DECIMAL(12,2)` is safe, and `DECIMAL(10,2)` to `DECIMAL(10,4)` is not: it goes from 8 integer digits to 6. A `Struct` must also keep its field names, their order and their nullability.
+
+Engine 1.99.0 and older raised `W031` for the changes below. They now raise `E031`:
+
+| Old type | New type |
+|----------|----------|
+| a type Rocky could not determine | any type |
+| any scalar type | a type Rocky could not determine |
+| any scalar type | `String`, `Variant`, `Array`, `Map` or `Struct` |
+| `Boolean` | a number, `Date`, `Timestamp`, `TimestampNtz` or `Binary` |
+| a number | `Boolean`, `Date`, `Timestamp`, `TimestampNtz` or `Binary` |
+| `Int32` | `Float32` |
+| `Int64` | `Float64` |
+| `Int32` or `Int64` | a decimal with too few integer digits |
+| `Float32` | `Int32` or `Int64` |
+| `Float32` or `Float64` | any decimal |
+| decimal of known precision | `Int32`, `Int64`, `Float32` or `Float64` |
+| decimal of unknown precision | `Float64` |
+| decimal of known precision | a decimal with the same or more precision, but fewer integer digits |
+| decimal of unknown precision and scale | a decimal of unknown precision and known scale |
+| `String` | `Binary`, or any decimal |
+| `Date` | `Timestamp`, `TimestampNtz`, `Boolean`, a number or `Binary` |
+| `Timestamp` | `TimestampNtz`, `Boolean`, a number or `Binary` |
+| `TimestampNtz` | `Timestamp`, `Boolean`, a number or `Binary` |
+| `Binary` | any other scalar type |
+| `Array`, `Map` or `Struct` | `Variant` |
+
+The other way round, a safe change inside a nested type, such as `Array` of `Int32` to `Array` of `Int64`, raised `E031` and now raises `W031`.
+
+### When Rocky could not determine a type
+
+Rocky shows such a type as `?`. A column that is `?` in both snapshots raises nothing. A column that is `?` in only one of them raises `E031`, because the change is not verified. The message says so.
+
+This happens when the producer adds a `CAST` to a column that had no type. It also happens when one snapshot was published with `--with-seed` and the other without it. Publish both snapshots the same way.
+
+The [promote gate](/reference/commands/core-pipeline/#branch-promote-flags) reads the same answer. A change that raises `E031` here blocks a promote of the producer's own model, unless you pass `--allow-breaking`.
 
 ## `pin` and `baseline` answer different questions
 
