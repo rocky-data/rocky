@@ -1011,18 +1011,15 @@ pub(crate) fn blast_radius_of(
 ) -> Option<(Vec<String>, Vec<String>)> {
     let graph = &result.semantic_graph;
     graph.model_schema(model)?;
-    let readers = |name: &str| -> Vec<String> {
-        let known = graph
+    let readers = |name: &str| {
+        graph
             .model_schema(name)
-            .map_or(&[][..], |schema| schema.downstream.as_slice());
-        known
-            .iter()
+            .into_iter()
+            .flat_map(|schema| &schema.downstream)
             .chain(graph.possible_readers(name))
-            .cloned()
-            .collect()
     };
 
-    let mut direct = readers(model);
+    let mut direct: Vec<String> = readers(model).cloned().collect();
     direct.sort();
     direct.dedup();
 
@@ -1033,7 +1030,7 @@ pub(crate) fn blast_radius_of(
         if !seen.insert(m.clone()) {
             continue;
         }
-        queue.extend(readers(&m).into_iter().filter(|d| !seen.contains(d)));
+        queue.extend(readers(&m).filter(|d| !seen.contains(*d)).cloned());
     }
     seen.remove(model);
     let transitive: Vec<String> = seen.into_iter().collect();

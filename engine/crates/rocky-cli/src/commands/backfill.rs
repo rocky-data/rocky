@@ -650,8 +650,8 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
 /// Scope mirrors containment's documented guarantee: readers whose read sets
 /// cannot be fully enumerated (CTEs, sub-queries — `lineage_is_provably_
 /// complete` rejects them) are best-effort out; declare the dependency with
-/// `ref()` for the hard guarantee. The exception is a read Rocky knows it
-/// cannot bind ([`ReaderEdges::possible`]): its reader is included.
+/// `ref()` for the hard guarantee. [`ReaderEdges::possible`] needs no pass
+/// here: [`blast_radius_of`] already follows those readers.
 fn extend_with_physical_readers(
     closure: &mut BTreeSet<String>,
     compiled: &CompileResult,
@@ -666,11 +666,7 @@ fn extend_with_physical_readers(
             if closure.contains(reader) {
                 continue;
             }
-            let mut read_producers = edges
-                .firm
-                .iter()
-                .chain(&edges.catalog_table)
-                .chain(&edges.possible);
+            let mut read_producers = edges.firm.iter().chain(&edges.catalog_table);
             if read_producers.any(|p| closure.contains(p)) {
                 closure.insert(reader.clone());
                 if let Some((_, transitive)) = blast_radius_of(compiled, reader) {
@@ -1308,6 +1304,27 @@ mod tests {
                 order.skipped,
                 vec![("mart".to_string(), "orders".to_string())],
                 "{seed}"
+            );
+        }
+    }
+
+    /// #3385: a bare name that two models write (`E056`) may read either, so
+    /// its reader counts for both.
+    #[test]
+    fn blast_radius_includes_an_ambiguous_reader_of_each_writer() {
+        let target = |schema: &str, table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"{table}\"\n")
+        };
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT 1 AS id", &target("s1", "t")),
+            ("b", "SELECT 1 AS id", &target("s2", "t")),
+            ("reader", "SELECT id FROM t", &target("s1", "reader")),
+        ]);
+        for writer in ["a", "b"] {
+            let reader = vec!["reader".to_string()];
+            assert_eq!(
+                blast_radius_of(&compiled, writer),
+                Some((reader.clone(), reader))
             );
         }
     }

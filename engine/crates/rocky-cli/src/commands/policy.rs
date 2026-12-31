@@ -1420,7 +1420,8 @@ effect = "allow"
             let models = dir.path().join("models");
             fs::create_dir_all(&models).unwrap();
             for (name, sql) in [
-                ("orders", "SELECT 1 AS id, 2 AS status"),
+                ("seeded", "SELECT 1 AS id, 2 AS status"),
+                ("orders", "SELECT id, status FROM seeded"),
                 ("mart", mart),
                 ("leaf", "SELECT status FROM mart"),
             ] {
@@ -1454,6 +1455,11 @@ effect = "allow"
             assert_eq!(
                 gate["orders"].reachable_downstreams,
                 out.model_attributes.reachable_downstreams
+            );
+            // One plain read further up, the guess still counts.
+            assert_eq!(
+                gate["seeded"].reachable_downstreams,
+                out.model_attributes.reachable_downstreams.map(|n| n + 1)
             );
             (out.model_attributes.reachable_downstreams, out.effect)
         };
