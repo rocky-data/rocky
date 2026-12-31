@@ -33,13 +33,18 @@
 //!   (`SELECT *` consumers shift), column added as NOT NULL, mask added.
 //! - [`BreakingSeverity::Info`]: model added, nullable column added,
 //!   type widening (Int32 → Int64), NOT NULL → nullable.
+//!
+//! A type change is narrowing unless it is proven to keep every value of the
+//! old type unchanged. A type Rocky could not determine
+//! ([`RockyType::Unknown`]) proves nothing, so a change from it or to it is
+//! `Breaking`.
 
 use std::collections::BTreeMap;
 
 use crate::models::{SurrogateKeySpec, SurrogateKeys};
 use rocky_ir::{
     ColumnSelection, LakehouseFormat, LakehouseOptions, MaterializationStrategy, ModelIr,
-    ProjectIr, RockyType, TargetRef, TypedColumn,
+    ProjectIr, RockyType, TargetRef, TypedColumn, decimal_parts_of,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -88,8 +93,9 @@ pub enum BreakingChange {
         column: String,
         old_type: String,
         new_type: String,
-        /// `true` when the new type cannot represent every value of the old
-        /// type (Int64 → Int32, Decimal precision shrink, Timestamp → Date).
+        /// `true` when the new type is not proven to keep every value of the
+        /// old type unchanged (Int64 → Int32, fewer Decimal integer digits,
+        /// any type → String, an undetermined type on either side).
         narrowing: bool,
     },
     /// A column's nullability flipped.
@@ -1048,43 +1054,84 @@ fn column_selection_to_vec(sel: &ColumnSelection) -> Vec<String> {
     }
 }
 
-/// Classifies a type change as narrowing (the new type cannot represent
-/// every value of the old type) versus widening / lateral.
+/// Whether a type change is narrowing: not proven to keep every value of the
+/// old type as the same value of the new type.
 ///
-/// Hand-coded for the canonical narrowing pairs Rocky cares about; defaults
-/// to `false` (widening) for anything not explicitly enumerated so the
-/// classifier doesn't over-alarm on unknown transitions.
+/// The arms above the last one list every pair that can be safe. A change to a
+/// `DecimalUnsized` is not one of them: its digits depend on the warehouse
+/// (#2356), so nothing shows that they are enough. A bare `DECIMAL` is
+/// `DECIMAL(18,3)` on DuckDB and rounds a `DECIMAL(10,4)`. The last arm
+/// is the answer for all other pairs. It names every variant on both sides
+/// and is not a `_`, so a new [`RockyType`] variant does not compile until it
+/// is placed here.
 fn is_type_narrowing(old: &RockyType, new: &RockyType) -> bool {
     use RockyType::*;
+    // Equal types are no change, also inside a nested type, and also when
+    // both are `Unknown`.
+    if old == new {
+        return false;
+    }
     match (old, new) {
-        (Int64, Int32 | Float32) => true,
-        (Float64, Float32 | Int32 | Int64) => true,
-        (
-            Decimal {
-                precision: op,
-                scale: os,
-            },
-            Decimal {
-                precision: np,
-                scale: ns,
-            },
-        ) => np < op || ns < os,
-        (String, Int32 | Int64 | Float32 | Float64 | Boolean | Date | Timestamp | TimestampNtz) => {
-            true
+        (Int32, Int64 | Float64) | (Float32, Float64) => false,
+        // Losing integer digits loses values as surely as losing scale does:
+        // `(10,2)` to `(10,4)` goes from 8 integer digits to 6.
+        (Int32 | Int64 | Decimal { .. }, Decimal { .. }) => {
+            match (decimal_parts_of(old), decimal_parts_of(new)) {
+                (Some((old_integer, old_scale)), Some((new_integer, new_scale))) => {
+                    new_integer < old_integer || new_scale < old_scale
+                }
+                // A malformed decimal has no known digits.
+                (None, _) | (_, None) => true,
+            }
         }
-        (Timestamp | TimestampNtz, Date) => true,
-        // A decimal with an unclaimed precision (#2356) may hold values a
-        // sized decimal, an integer or a 32-bit float cannot. The reverse, a
-        // sized decimal becoming unsized, keeps every value a decimal unless
-        // the known scale shrinks, which drops fraction digits (#2398).
-        (DecimalUnsized { .. }, Decimal { .. } | Int32 | Int64 | Float32) => true,
+        (Array(old), Array(new)) => is_type_narrowing(old, new),
+        (Map(old_key, old_value), Map(new_key, new_value)) => {
+            is_type_narrowing(old_key, new_key) || is_type_narrowing(old_value, new_value)
+        }
+        (Struct(old), Struct(new)) => {
+            old.len() != new.len()
+                || old.iter().zip(new).any(|(old, new)| {
+                    old.name != new.name
+                        || old.nullable != new.nullable
+                        || is_type_narrowing(&old.data_type, &new.data_type)
+                })
+        }
         (
-            Decimal { scale: os, .. } | DecimalUnsized { scale: Some(os) },
-            DecimalUnsized { scale: Some(ns) },
-        ) => ns < os,
-        (Decimal { .. } | DecimalUnsized { .. }, DecimalUnsized { .. }) => false,
-        (Array(_) | Map(..) | Struct(_) | Variant, _) if !matches!(new, Variant) => true,
-        _ => false,
+            Boolean
+            | Int32
+            | Int64
+            | Float32
+            | Float64
+            | Decimal { .. }
+            | DecimalUnsized { .. }
+            | String
+            | Date
+            | Timestamp
+            | TimestampNtz
+            | Binary
+            | Array(_)
+            | Map(..)
+            | Struct(_)
+            | Variant
+            | Unknown,
+            Boolean
+            | Int32
+            | Int64
+            | Float32
+            | Float64
+            | Decimal { .. }
+            | DecimalUnsized { .. }
+            | String
+            | Date
+            | Timestamp
+            | TimestampNtz
+            | Binary
+            | Array(_)
+            | Map(..)
+            | Struct(_)
+            | Variant
+            | Unknown,
+        ) => true,
     }
 }
 
@@ -1099,15 +1146,14 @@ mod tests {
     use crate::policy::classify_findings_by_model;
     use rocky_ir::{
         ColumnMask, ColumnSelection, GovernanceConfig, MaterializationStrategy, ModelIr, ProjectIr,
-        SourceRef, TargetRef, TypedColumn,
+        SourceRef, StructField, TargetRef, TypedColumn, is_assignable,
     };
     use std::sync::Arc;
 
-    /// #2356: a decimal with an unclaimed precision becoming sized (or an
-    /// integer) can lose values; a sized decimal becoming unsized cannot,
-    /// unless its known scale shrinks (#2398).
+    /// #2356: the digits of an unsized decimal are not known, so no change to
+    /// it or from it is proven to keep every value.
     #[test]
-    fn decimal_unsized_narrowing_is_one_way() {
+    fn decimal_unsized_is_narrowing_both_ways() {
         let unsized_decimal = |scale| RockyType::DecimalUnsized { scale };
         let sized = RockyType::Decimal {
             precision: 38,
@@ -1115,32 +1161,295 @@ mod tests {
         };
         assert!(is_type_narrowing(&unsized_decimal(Some(2)), &sized));
         assert!(is_type_narrowing(&unsized_decimal(None), &RockyType::Int64));
-        assert!(!is_type_narrowing(&sized, &unsized_decimal(Some(2))));
-        assert!(!is_type_narrowing(&sized, &unsized_decimal(Some(4))));
-        assert!(!is_type_narrowing(&sized, &unsized_decimal(None)));
-        assert!(!is_type_narrowing(
+        assert!(is_type_narrowing(&sized, &unsized_decimal(Some(2))));
+        assert!(is_type_narrowing(&sized, &unsized_decimal(Some(4))));
+        assert!(is_type_narrowing(&sized, &unsized_decimal(None)));
+        assert!(is_type_narrowing(
             &unsized_decimal(None),
             &RockyType::Float64
         ));
 
-        // A known scale that shrinks drops fraction digits.
         assert!(is_type_narrowing(&sized, &unsized_decimal(Some(1))));
         assert!(is_type_narrowing(
             &unsized_decimal(Some(4)),
             &unsized_decimal(Some(2))
         ));
-        assert!(!is_type_narrowing(
+        assert!(is_type_narrowing(
             &unsized_decimal(Some(2)),
             &unsized_decimal(Some(4))
         ));
-        assert!(!is_type_narrowing(
+        assert!(is_type_narrowing(
             &unsized_decimal(Some(2)),
             &unsized_decimal(None)
         ));
-        assert!(!is_type_narrowing(
+        assert!(is_type_narrowing(
             &unsized_decimal(None),
             &unsized_decimal(Some(2))
         ));
+    }
+
+    fn dec(precision: u8, scale: u8) -> RockyType {
+        RockyType::Decimal { precision, scale }
+    }
+
+    fn unsized_dec(scale: Option<u8>) -> RockyType {
+        RockyType::DecimalUnsized { scale }
+    }
+
+    fn array(inner: RockyType) -> RockyType {
+        RockyType::Array(Box::new(inner))
+    }
+
+    fn map(key: RockyType, value: RockyType) -> RockyType {
+        RockyType::Map(Box::new(key), Box::new(value))
+    }
+
+    fn structure(fields: &[(&str, RockyType, bool)]) -> RockyType {
+        RockyType::Struct(
+            fields
+                .iter()
+                .map(|(name, data_type, nullable)| StructField {
+                    name: (*name).to_string(),
+                    data_type: data_type.clone(),
+                    nullable: *nullable,
+                })
+                .collect(),
+        )
+    }
+
+    /// The row and column of a variant in the table below. A new variant does
+    /// not compile until it has a place here.
+    fn table_index(ty: &RockyType) -> usize {
+        match ty {
+            RockyType::Boolean => 0,
+            RockyType::Int32 => 1,
+            RockyType::Int64 => 2,
+            RockyType::Float32 => 3,
+            RockyType::Float64 => 4,
+            RockyType::Decimal { .. } => 5,
+            RockyType::DecimalUnsized { .. } => 6,
+            RockyType::String => 7,
+            RockyType::Date => 8,
+            RockyType::Timestamp => 9,
+            RockyType::TimestampNtz => 10,
+            RockyType::Binary => 11,
+            RockyType::Array(_) => 12,
+            RockyType::Map(..) => 13,
+            RockyType::Struct(_) => 14,
+            RockyType::Variant => 15,
+            RockyType::Unknown => 16,
+        }
+    }
+
+    /// The answer for every ordered pair of variants. `=` is no change, `s`
+    /// is safe, `B` is breaking. The decimal is wide enough for `Int64`; the
+    /// digit and nested rules have their own test below.
+    #[test]
+    fn type_change_table_covers_every_pair_of_variants() {
+        use RockyType::*;
+        #[rustfmt::skip]
+        let table: [(RockyType, &str); 17] = [
+            // new:                          b i I f F d u S D T N b A M S V ?
+            (Boolean,                       "= B B B B B B B B B B B B B B B B"),
+            (Int32,                         "B = s B s s B B B B B B B B B B B"),
+            (Int64,                         "B B = B B s B B B B B B B B B B B"),
+            (Float32,                       "B B B = s B B B B B B B B B B B B"),
+            (Float64,                       "B B B B = B B B B B B B B B B B B"),
+            (dec(38, 2),                    "B B B B B = B B B B B B B B B B B"),
+            (unsized_dec(None),             "B B B B B B = B B B B B B B B B B"),
+            (String,                        "B B B B B B B = B B B B B B B B B"),
+            (Date,                          "B B B B B B B B = B B B B B B B B"),
+            (Timestamp,                     "B B B B B B B B B = B B B B B B B"),
+            (TimestampNtz,                  "B B B B B B B B B B = B B B B B B"),
+            (Binary,                        "B B B B B B B B B B B = B B B B B"),
+            (array(Int32),                  "B B B B B B B B B B B B = B B B B"),
+            (map(String, Int32),            "B B B B B B B B B B B B B = B B B"),
+            (structure(&[("a", Int32, true)]), "B B B B B B B B B B B B B B = B B"),
+            (Variant,                       "B B B B B B B B B B B B B B B = B"),
+            (Unknown,                       "B B B B B B B B B B B B B B B B ="),
+        ];
+        for (row, (old, answers)) in table.iter().enumerate() {
+            assert_eq!(table_index(old), row, "{old} is in the wrong row");
+            let answers: Vec<&str> = answers.split(' ').collect();
+            assert_eq!(answers.len(), table.len(), "the row of {old}");
+            for ((new, _), answer) in table.iter().zip(answers) {
+                assert_eq!(answer == "=", old == new, "{old} to {new}");
+                assert_eq!(
+                    is_type_narrowing(old, new),
+                    answer == "B",
+                    "{old} to {new}, expected {answer}"
+                );
+            }
+        }
+    }
+
+    /// Both sides of each decimal and nested rule.
+    #[test]
+    fn type_change_decimal_and_nested_boundaries() {
+        use RockyType::*;
+        let safe = [
+            // 10 integer digits hold an `Int32`, 19 an `Int64`.
+            (Int32, dec(10, 0)),
+            (Int32, dec(12, 2)),
+            (Int64, dec(19, 0)),
+            (Int64, dec(21, 2)),
+            (dec(10, 2), dec(12, 2)),
+            (dec(10, 2), dec(12, 4)),
+            (array(Int32), array(Int64)),
+            (array(array(Int32)), array(array(Int64))),
+            (array(dec(10, 2)), array(dec(12, 2))),
+            (map(Int32, Date), map(Int64, Date)),
+            (map(String, Int32), map(String, Int64)),
+            // An inner type that is `Unknown` on both sides is no change.
+            (map(Unknown, Int32), map(Unknown, Int64)),
+            (
+                structure(&[("a", Int32, true), ("b", Unknown, false)]),
+                structure(&[("a", Int64, true), ("b", Unknown, false)]),
+            ),
+        ];
+        for (old, new) in &safe {
+            assert!(!is_type_narrowing(old, new), "{old} to {new} is safe");
+            assert!(is_type_narrowing(new, old), "{new} to {old} is breaking");
+        }
+
+        let base = structure(&[("a", Int32, true), ("b", String, false)]);
+        let breaking = [
+            (Int32, dec(9, 0)),
+            (Int32, dec(11, 2)),
+            (Int64, dec(18, 0)),
+            (Int64, dec(20, 2)),
+            (dec(10, 2), dec(10, 1)),
+            (dec(10, 2), dec(10, 4)),
+            (dec(10, 2), dec(11, 4)),
+            (dec(10, 2), dec(9, 2)),
+            (dec(10, 0), Int64),
+            (Int32, unsized_dec(Some(0))),
+            (Int64, unsized_dec(None)),
+            (dec(10, 2), unsized_dec(None)),
+            (dec(10, 2), unsized_dec(Some(1))),
+            (dec(10, 2), unsized_dec(Some(2))),
+            (unsized_dec(Some(2)), unsized_dec(None)),
+            (unsized_dec(Some(2)), unsized_dec(Some(3))),
+            (array(dec(10, 2)), array(unsized_dec(Some(2)))),
+            (dec(10, 2), Float64),
+            (unsized_dec(None), unsized_dec(Some(2))),
+            (unsized_dec(Some(0)), Int64),
+            // A scale above the precision is malformed: no known digits.
+            (dec(2, 4), dec(38, 4)),
+            (dec(10, 2), dec(2, 4)),
+            (array(Int32), array(String)),
+            (array(Int64), array(Unknown)),
+            (array(Unknown), array(Int64)),
+            (array(Int32), Int32),
+            (Int32, array(Int32)),
+            (map(Int64, Date), map(Int32, Date)),
+            (map(String, Int32), map(Int32, Int32)),
+            (map(Int32, Int64), map(Int64, Int32)),
+            (base.clone(), structure(&[("a", Int32, true)])),
+            (
+                base.clone(),
+                structure(&[("a", Int32, true), ("b", String, false), ("c", Date, true)]),
+            ),
+            (
+                base.clone(),
+                structure(&[("b", String, false), ("a", Int32, true)]),
+            ),
+            (
+                base.clone(),
+                structure(&[("a", Int32, true), ("renamed", String, false)]),
+            ),
+            (
+                base.clone(),
+                structure(&[("a", Int32, false), ("b", String, false)]),
+            ),
+            (
+                base.clone(),
+                structure(&[("a", Int32, true), ("b", String, true)]),
+            ),
+            // One safe field does not hide an unsafe one.
+            (base, structure(&[("a", Int64, true), ("b", Date, false)])),
+        ];
+        for (old, new) in &breaking {
+            assert!(is_type_narrowing(old, new), "{old} to {new} is breaking");
+        }
+    }
+
+    /// For known scalar types, a change is safe exactly when the old type is
+    /// assignable to the new one. The exceptions are pairs that
+    /// `is_assignable` accepts and that are not proven to keep every value:
+    /// `Int64` to `Float64`, `TimestampNtz` to `Timestamp`, and a change to a
+    /// decimal of unknown precision.
+    #[test]
+    fn type_narrowing_is_the_opposite_of_assignable_for_scalars() {
+        use RockyType::*;
+        let scalars = [
+            Boolean,
+            Int32,
+            Int64,
+            Float32,
+            Float64,
+            dec(9, 0),
+            dec(10, 0),
+            dec(19, 0),
+            dec(10, 2),
+            dec(10, 4),
+            dec(12, 2),
+            dec(38, 2),
+            unsized_dec(None),
+            unsized_dec(Some(0)),
+            unsized_dec(Some(2)),
+            unsized_dec(Some(4)),
+            String,
+            Date,
+            Timestamp,
+            TimestampNtz,
+            Binary,
+        ];
+        for old in &scalars {
+            for new in &scalars {
+                let exception = matches!((old, new), (Int64, Float64) | (TimestampNtz, Timestamp))
+                    || (old != new
+                        && matches!(new, DecimalUnsized { .. })
+                        && is_assignable(old, new));
+                assert_eq!(
+                    is_type_narrowing(old, new) == is_assignable(old, new),
+                    exception,
+                    "{old} to {new}"
+                );
+            }
+        }
+    }
+
+    /// A type that appears or disappears is reported, never `Info`. A column
+    /// with no type on either side is no change.
+    #[test]
+    fn unknown_on_one_side_is_breaking() {
+        let with = |data_type| {
+            let mut m = base_model();
+            m.typed_columns[0].data_type = data_type;
+            project(vec![m])
+        };
+        for (old, new) in [
+            (RockyType::Unknown, RockyType::Int64),
+            (RockyType::Int64, RockyType::Unknown),
+        ] {
+            let findings = diff_project_ir(&with(old), &with(new));
+            assert!(
+                matches!(
+                    findings.as_slice(),
+                    [BreakingFinding {
+                        change: BreakingChange::ColumnTypeChanged {
+                            narrowing: true,
+                            ..
+                        },
+                        severity: BreakingSeverity::Breaking,
+                    }]
+                ),
+                "{findings:?}"
+            );
+        }
+        let same = diff_project_ir(&with(RockyType::Unknown), &with(RockyType::Unknown));
+        assert!(same.is_empty(), "{same:?}");
     }
 
     fn typed_col(name: &str, ty: RockyType, nullable: bool) -> TypedColumn {

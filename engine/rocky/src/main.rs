@@ -3322,6 +3322,8 @@ enum PlanSubcommand {
     /// Plan a branch promotion — run the approval + breaking-change gates
     /// and persist a `PromotePlan` to `.rocky/plans/<plan_id>.json`.
     ///
+    /// The breaking-change gate compares the models against `--base`.
+    ///
     /// On success emits a `PlanOutput` with `plan_kind: "promote"` and the
     /// `plan_id` needed for `rocky apply <plan_id>`.
     ///

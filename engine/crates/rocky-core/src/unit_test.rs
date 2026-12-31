@@ -30,7 +30,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::traits::SqlDialect;
+use crate::traits::{SqlDialect, quote_if_plain};
 
 /// A unit test definition from a model sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -207,7 +207,7 @@ pub fn fixture_to_sql(fixture: &TestFixture, dialect: &dyn SqlDialect) -> Option
                 let lit = table
                     .get(*col)
                     .map_or_else(|| "NULL".to_string(), |v| json_to_sql_literal(v, dialect));
-                format!("{lit} AS {col}")
+                format!("{lit} AS {}", quote_if_plain(dialect, col))
             })
             .collect();
         selects.push(format!("SELECT {}", col_exprs.join(", ")));
@@ -259,7 +259,7 @@ mod tests {
         let sql = fixture_to_sql(&fixture, &standard()).unwrap();
         assert!(sql.starts_with("CREATE OR REPLACE TABLE orders AS"));
         assert!(sql.contains("UNION ALL"));
-        assert!(sql.contains("1 AS id"));
+        assert!(sql.contains("1 AS \"id\""));
     }
 
     #[test]
@@ -329,14 +329,14 @@ mod tests {
         let selects: Vec<&str> = sql.split("UNION ALL").collect();
         assert_eq!(selects.len(), 2);
         // Both branches project the same two columns in the same order.
-        assert!(selects[0].contains("NULL AS email"));
-        assert!(selects[0].contains("1 AS id"));
-        assert!(selects[1].contains("'a@b.com' AS email"));
-        assert!(selects[1].contains("2 AS id"));
+        assert!(selects[0].contains("NULL AS \"email\""));
+        assert!(selects[0].contains("1 AS \"id\""));
+        assert!(selects[1].contains("'a@b.com' AS \"email\""));
+        assert!(selects[1].contains("2 AS \"id\""));
         // Every SELECT lists email then id (consistent shape across the union).
         for sel in &selects {
-            let email_at = sel.find("AS email").expect("email column");
-            let id_at = sel.find("AS id").expect("id column");
+            let email_at = sel.find("AS \"email\"").expect("email column");
+            let id_at = sel.find("AS \"id\"").expect("id column");
             assert!(email_at < id_at, "columns must be in stable union order");
         }
     }
@@ -351,8 +351,8 @@ mod tests {
             rows: vec![serde_json::json!({ "id": 1, "email": serde_json::Value::Null })],
         };
         let sql = fixture_to_sql(&fixture, &standard()).unwrap();
-        assert!(sql.contains("NULL AS email"));
-        assert!(sql.contains("1 AS id"));
+        assert!(sql.contains("NULL AS \"email\""));
+        assert!(sql.contains("1 AS \"id\""));
     }
 
     #[test]

@@ -882,7 +882,7 @@ Diff against another base and models directory with `rocky ci-diff release/2026-
 
 The output also has an `incomplete_lineage` list, the same list as in [`rocky lineage-diff`](#incomplete-lineage-in-a-diff). The table output prints it under a `Lineage incomplete` heading.
 
-`--semantic` adds a `breaking_findings` array, omitted when empty or without the flag. Each finding has a tagged `change` object (a `kind` discriminator such as `column_type_changed`, with `model`, `column`, `old_type`, `new_type` and `narrowing`) and a `severity` (`breaking`, `warning` or `info`).
+`--semantic` adds a `breaking_findings` array, omitted when empty or without the flag. Each finding has a tagged `change` object (a `kind` discriminator such as `column_type_changed`, with `model`, `column`, `old_type`, `new_type` and `narrowing`) and a `severity` (`breaking`, `warning` or `info`). `narrowing` is `true` for every type change that is not in the list of [safe type changes](/concepts/cross-team-contracts/#type-changes-e031-and-w031).
 Use `--semantic` to surface findings on every PR. [`rocky branch promote`](/reference/commands/core-pipeline/#rocky-branch) blocks the promote. The findings are JSON-only: `--output table` does not print them.
 
 ### Snapshot modes

@@ -992,6 +992,35 @@ pub(crate) fn run_approval_gate(
     Ok((approvals_used, approvals_rejected))
 }
 
+/// The base of a promote's breaking-change gate: the git ref, and the flag
+/// that sets it on the command the user ran.
+///
+/// The two promote commands share the gate but spell the flag differently
+/// (#3374), so a refusal must name the flag of its own command.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PromoteBase<'a> {
+    pub(crate) git_ref: &'a str,
+    flag: &'static str,
+}
+
+impl<'a> PromoteBase<'a> {
+    /// The base of `rocky plan promote`, set with `--base`.
+    pub(crate) fn plan_promote(git_ref: &'a str) -> Self {
+        Self {
+            git_ref,
+            flag: "--base",
+        }
+    }
+
+    /// The base of `rocky branch promote`, set with `--base-ref`.
+    pub(crate) fn branch_promote(git_ref: &'a str) -> Self {
+        Self {
+            git_ref,
+            flag: "--base-ref",
+        }
+    }
+}
+
 /// Run the breaking-change gate for a plan step, updating `audit`.
 ///
 /// Mirrors the internal `evaluate_breaking_change_gate`:
@@ -1010,7 +1039,7 @@ pub(crate) fn run_approval_gate(
 pub(crate) fn run_breaking_change_gate_for_plan(
     config_path: &Path,
     models_dir: &Path,
-    base_ref: &str,
+    base: PromoteBase<'_>,
     audit: &mut Vec<AuditEvent>,
     actor: &ApproverIdentity,
     record: &BranchRecord,
@@ -1019,7 +1048,7 @@ pub(crate) fn run_breaking_change_gate_for_plan(
     evaluate_breaking_change_gate(
         config_path,
         models_dir,
-        base_ref,
+        base,
         audit,
         actor,
         record,
@@ -2152,7 +2181,7 @@ pub async fn run_branch_promote(
         root,
         config_path,
         models_dir,
-        base_ref,
+        PromoteBase::branch_promote(base_ref),
         branch_name,
         filter,
         pipeline_name,
@@ -2358,7 +2387,7 @@ fn failing_tests_block_output(
     }
 }
 
-/// Compute breaking-change findings between `base_ref` and HEAD for the
+/// Compute breaking-change findings between `base` and HEAD for the
 /// pre-promote gate. Returns:
 ///
 /// - `Some(findings)` when both refs compiled cleanly and the typed-IR diff
@@ -2378,13 +2407,18 @@ fn failing_tests_block_output(
 fn evaluate_breaking_change_gate(
     config_path: &Path,
     models_dir: &Path,
-    base_ref: &str,
+    base: PromoteBase<'_>,
     audit: &mut Vec<AuditEvent>,
     actor: &ApproverIdentity,
     record: &BranchRecord,
     branch_state_hash: &str,
 ) -> anyhow::Result<Option<Vec<BreakingFinding>>> {
     use rocky_compiler::compile::{self, CompilerConfig};
+
+    let PromoteBase {
+        git_ref: base_ref,
+        flag: base_flag,
+    } = base;
 
     let push_skip = |audit: &mut Vec<AuditEvent>, reason: String| {
         audit.push(AuditEvent {
@@ -2408,7 +2442,7 @@ fn evaluate_breaking_change_gate(
     // directory used to skip before git was read. Its base is still read,
     // because a replication `--all` run can execute models from that
     // directory, so deleting them is still gated. But a base it cannot read
-    // (a `--base-ref` that does not exist locally, or a git read failure)
+    // (a ref that does not exist locally, or a git read failure)
     // skips, as it did before, instead of refusing. A project with no
     // `rocky.toml` is not lenient: `models/` is its models directory by
     // default. A config that does not load is refused below.
@@ -2507,7 +2541,7 @@ fn evaluate_breaking_change_gate(
                     "cannot evaluate the breaking-change gate: {error}. A promote past a \
                      gate that could not read or compile the base would let a breaking \
                      change through unexamined. Fix the models at '{base_ref}', or pass a \
-                     `--base-ref` that names a commit whose models compile, then re-run \
+                     `{base_flag}` that names a commit whose models compile, then re-run \
                      the promote"
                 ));
             }
@@ -4181,7 +4215,7 @@ mod tests {
         let findings = evaluate_breaking_change_gate(
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             &mut audit,
             &dummy_actor(),
             &record,
@@ -4262,7 +4296,7 @@ mod tests {
         let findings = evaluate_breaking_change_gate(
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             &mut audit,
             &dummy_actor(),
             &record,
@@ -4316,7 +4350,7 @@ mod tests {
         let result = evaluate_breaking_change_gate(
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             &mut audit,
             &dummy_actor(),
             &record,
@@ -4375,7 +4409,7 @@ mod tests {
         let findings = evaluate_breaking_change_gate(
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             &mut audit,
             &dummy_actor(),
             &record,
@@ -4421,7 +4455,7 @@ mod tests {
         let findings = evaluate_breaking_change_gate(
             &config_path,
             &missing,
-            "main",
+            PromoteBase::branch_promote("main"),
             &mut audit,
             &dummy_actor(),
             &record,
@@ -4545,7 +4579,7 @@ mod tests {
             let result = evaluate_breaking_change_gate(
                 &dir.join("rocky.toml"),
                 &models_dir,
-                "no-such-ref",
+                PromoteBase::branch_promote("no-such-ref"),
                 &mut audit,
                 &dummy_actor(),
                 &sample_record("fix_price"),
@@ -4575,7 +4609,7 @@ mod tests {
         let result = evaluate_breaking_change_gate(
             &dir.join("rocky.toml"),
             models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             audit,
             &dummy_actor(),
             &sample_record("fix_price"),
@@ -4666,7 +4700,7 @@ mod tests {
         let result = evaluate_breaking_change_gate(
             &dir.join("rocky.toml"),
             &models_dir,
-            "mian",
+            PromoteBase::branch_promote("mian"),
             &mut audit,
             &dummy_actor(),
             &sample_record("fix_price"),
@@ -4722,7 +4756,7 @@ mod tests {
         let result = evaluate_breaking_change_gate(
             &dir.join("rocky.toml"),
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             &mut audit,
             &dummy_actor(),
             &sample_record("fix_price"),
@@ -4763,7 +4797,7 @@ mod tests {
         let result = evaluate_breaking_change_gate(
             &dir.join("rocky.toml"),
             &models_dir,
-            "mian",
+            PromoteBase::branch_promote("mian"),
             &mut audit,
             &dummy_actor(),
             &sample_record("fix_price"),
@@ -6737,7 +6771,7 @@ auto_create_schemas = true
             dir,
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             legacy_name,
             None,
             None,
@@ -6976,7 +7010,7 @@ auto_create_schemas = true
             dir,
             &config_path,
             &models_dir,
-            "main", // base_ref — repo is fresh so the breaking-change gate skips
+            PromoteBase::branch_promote("main"), // base_ref — repo is fresh so the breaking-change gate skips
             "fix_price",
             None,  // filter
             None,  // pipeline
@@ -7095,7 +7129,7 @@ effect = "deny"
             dir,
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             "fix_price",
             None,
             None,
@@ -7259,7 +7293,7 @@ effect = "deny"
             dir,
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             "fix_price",
             None,
             None,
@@ -7695,7 +7729,7 @@ adapter = "default"
             dir,
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             "ci_demo",
             None,
             Some("marts"),
@@ -7867,7 +7901,7 @@ adapter = "default"
             dir,
             &config_path,
             &models_dir,
-            "main",
+            PromoteBase::branch_promote("main"),
             "fix",
             None,
             Some("marts"),
@@ -8005,15 +8039,10 @@ adapter = "default"
         );
     }
 
-    /// 🔴 BLOCKER 2 (end-to-end): a real breaking-change block via the bare verb
-    /// returns a non-zero exit (Err) AND routes through the typed
-    /// `PromoteBlockedByBreakingChanges` — the branch that emits the stdout JSON
-    /// (asserted content-wise by `breaking_block_output_preserves_stdout_contract`
-    /// and byte-wise end-to-end by the semantic-breaking-change POC). Pre-fix
-    /// this block `?`-swallowed into a stderr-only error with no stdout JSON.
-    #[tokio::test]
+    /// The bare `rocky branch promote`, without `--allow-breaking`, of a branch
+    /// that changes one model from `base_sql` (committed) to `head_sql`.
     #[allow(clippy::await_holding_lock)]
-    async fn bare_promote_breaking_block_errors_and_routes_stdout_json() {
+    async fn bare_promote_of_edit(base_sql: &str, head_sql: &str) -> anyhow::Result<()> {
         use rocky_core::config::PolicyPrincipal;
 
         let tmp = TempDir::new().unwrap();
@@ -8060,14 +8089,13 @@ auto_create_schemas = true
         )
         .unwrap();
 
-        // Base commit: the model carries columns (id, amount).
         write_transformation_model(
             &models_dir,
             "fct_orders",
             "warehouse",
             "marts",
             "fct_orders",
-            "SELECT 1 AS id, 2 AS amount",
+            base_sql,
         );
         for git_args in [
             ["add", "-A"].as_slice(),
@@ -8080,15 +8108,14 @@ auto_create_schemas = true
                 .expect("git commit");
             assert!(status.success(), "git {git_args:?} failed");
         }
-        // Working tree drops `amount` → a `column_dropped` = Breaking finding.
-        std::fs::write(models_dir.join("fct_orders.sql"), "SELECT 1 AS id").unwrap();
+        std::fs::write(models_dir.join("fct_orders.sql"), head_sql).unwrap();
 
         run_branch_create(&state_path, "fix", None, false).unwrap();
 
         let _cwd_guard = cwd_lock();
         let saved_cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(dir).unwrap();
-        // base_ref = HEAD (the committed 2-column model); working tree is 1-column.
+        // base_ref = HEAD (the committed model); the working tree has the edit.
         let result = run_branch_promote(
             dir,
             &state_path,
@@ -8107,6 +8134,19 @@ auto_create_schemas = true
         )
         .await;
         std::env::set_current_dir(saved_cwd).unwrap();
+        result
+    }
+
+    /// 🔴 BLOCKER 2 (end-to-end): a real breaking-change block via the bare verb
+    /// returns a non-zero exit (Err) AND routes through the typed
+    /// `PromoteBlockedByBreakingChanges` — the branch that emits the stdout JSON
+    /// (asserted content-wise by `breaking_block_output_preserves_stdout_contract`
+    /// and byte-wise end-to-end by the semantic-breaking-change POC). Pre-fix
+    /// this block `?`-swallowed into a stderr-only error with no stdout JSON.
+    #[tokio::test]
+    async fn bare_promote_breaking_block_errors_and_routes_stdout_json() {
+        // Drops `amount`: a `column_dropped` = Breaking finding.
+        let result = bare_promote_of_edit("SELECT 1 AS id, 2 AS amount", "SELECT 1 AS id").await;
 
         let err =
             result.expect_err("a breaking-change block must fail the bare promote (non-zero exit)");
@@ -8115,6 +8155,49 @@ auto_create_schemas = true
                 .is_some(),
             "the block must route through PromoteBlockedByBreakingChanges (the stdout-JSON branch), \
              got: {err}"
+        );
+    }
+
+    /// A type change that does not keep every value refuses the promote
+    /// without `--allow-breaking`. A widening passes the gate: what stops it
+    /// here, if anything, is not a breaking change.
+    #[tokio::test]
+    async fn bare_promote_refuses_a_narrowed_decimal() {
+        use rocky_core::breaking_change::BreakingChange;
+
+        let base = "SELECT CAST(1 AS DECIMAL(10,2)) AS amount";
+        let blocked = |result: anyhow::Result<()>| {
+            result.err().and_then(|e| {
+                e.downcast::<crate::commands::plan::PromoteBlockedByBreakingChanges>()
+                    .ok()
+            })
+        };
+
+        let refused =
+            blocked(bare_promote_of_edit(base, "SELECT CAST(1 AS BIGINT) AS amount").await)
+                .expect("DECIMAL(10,2) to INT64 must refuse the promote");
+        let breaking: Vec<_> = refused
+            .findings
+            .iter()
+            .filter(|f| f.is_breaking())
+            .collect();
+        assert!(
+            matches!(
+                breaking.as_slice(),
+                [finding] if matches!(
+                    &finding.change,
+                    BreakingChange::ColumnTypeChanged { old_type, new_type, narrowing: true, .. }
+                        if old_type == "DECIMAL(10,2)" && new_type == "INT64"
+                )
+            ),
+            "{:?}",
+            refused.findings
+        );
+
+        let widened = bare_promote_of_edit(base, "SELECT CAST(1 AS DECIMAL(12,2)) AS amount").await;
+        assert!(
+            blocked(widened).is_none(),
+            "a wider decimal is not a breaking change"
         );
     }
 
@@ -8730,7 +8813,13 @@ mod warehouse_reading_tests {
         // The base compile runs git from the working directory.
         let findings = in_dir(fx.dir.path(), || {
             super::evaluate_breaking_change_gate(
-                &fx.config, &fx.models, "HEAD", &mut audit, &actor, &record, "hash",
+                &fx.config,
+                &fx.models,
+                super::PromoteBase::branch_promote("HEAD"),
+                &mut audit,
+                &actor,
+                &record,
+                "hash",
             )
         })
         .expect("the gate must not refuse")

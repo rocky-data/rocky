@@ -628,7 +628,7 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `E027` | Budget exceeded -- projected spend over the model's `[budget]` ceiling |
 | `E028` | Required run variable (`@var(name)`) referenced but no `--var` supplied and no inline default |
 | `E029` | A bare column name is ambiguous: two joined relations both have it. See [Ambiguous column names](#ambiguous-column-names-e029) |
-| `E030`--`E032` | Imported producer dropped a column, narrowed its type, or tightened it to NOT NULL, and this project reads it (cross-team contract). See [Cross-Team Contracts](/concepts/cross-team-contracts/) |
+| `E030`--`E032` | Imported producer dropped a column, changed its type in a way that is not proven safe, or tightened it to NOT NULL, and this project reads it (cross-team contract). See [Cross-Team Contracts](/concepts/cross-team-contracts/) |
 | `E033` | Imported snapshot's recipe hash does not match the configured `pin` |
 | `E034` | Imported snapshot declares a format version newer than this build of rocky can read |
 | `E035` | Managed-Iceberg `format_options` declares a combination the warehouse rejects (e.g. `partition_by` + `cluster_by`) |
@@ -682,7 +682,7 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `W014` | `rocky serve` could not load the transformation pipelines' models (a shared model name, a malformed sidecar, a dangling models directory). `/api/v1/models` shows only `models/`, `/api/v1/dag` answers the load error, and with no model in `models/` the server reports `engine_not_ready`. Also raised for a pipeline whose models directory is missing, unless it sets `allow_empty_models = true`. Clears at the next recompile or restart |
 | `W024` | A `time_interval` model's window filter, which passes `E024`, is not on its `time_column`. A re-run inserts a row whose `time_column` is outside the window again. See [Filter on the time column](/concepts/time-interval/#filter-on-the-time-column-w024) |
 | `W030` | Imported producer added a column, surfaced only to consumers reading it via `SELECT *` |
-| `W031` | Imported producer widened the type of a column this project reads (cross-team contract) |
+| `W031` | Imported producer changed the type of a column this project reads, and the change keeps every value (cross-team contract) |
 | `W046` | An `incremental` model sets `lookback` without `unique_key`, so the re-read window is appended again each run |
 | `W048` | A model reads a model version whose `deprecation_date` has passed or is less than 30 days away |
 | `W051` | A user-defined function call could not be fully verified (an unknown argument type, or an implicit argument conversion) |

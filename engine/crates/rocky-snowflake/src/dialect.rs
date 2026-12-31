@@ -561,6 +561,26 @@ fn is_safe_snowflake_varchar_widening(target: &str, source: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Snowflake folds a bare name to upper case. A quoted CSV header or
+    /// fixture key must fold the same way, or it names another column.
+    #[test]
+    fn a_name_that_rocky_quotes_still_folds_to_upper_case() {
+        let d = dialect();
+        assert_eq!(rocky_core::traits::quote_if_plain(&d, "Name"), "\"NAME\"");
+        assert_eq!(
+            rocky_core::traits::quote_if_plain(&d, "two words"),
+            "two words"
+        );
+        let batch = rocky_core::arrow_loader::RowBatch {
+            column_names: vec!["Name".into(), "order".into()],
+            rows: vec![vec!["a".into(), "1".into()]],
+            row_count: 1,
+        };
+        let sql =
+            rocky_core::arrow_loader::generate_batch_insert_sql(&batch, "db.s.t", &d).unwrap();
+        assert!(sql.contains("(\"NAME\", \"ORDER\")"), "{sql}");
+    }
+
     /// #2376: the hold-back bound reuses `watermark_where`'s column and
     /// literal, so the two bounds compare the same way.
     #[test]
