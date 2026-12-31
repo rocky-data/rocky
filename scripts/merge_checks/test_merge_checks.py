@@ -92,7 +92,8 @@ class Records(unittest.TestCase):
             record(): ("CLEAN", HEAD, False),
             record("CLEAN with nits", rest="\n"): ("CLEAN", HEAD, False),
             record("BLOCK", rest="\n\nA long report. BLOCK. Head " + OTHER): ("BLOCK", HEAD, False),
-            record(rest="\nReviewer: x\nRests on: y\nruling: schema"): ("CLEAN", HEAD, False),
+            record(rest="\nReviewer: x\nRests on: y\nruling: schema"): ("CLEAN", HEAD, True),
+            record(rest="\n\nThe ruling: none. No ruling needed."): ("CLEAN", HEAD, False),
             record(rest="\nRests on: y").replace("\n", "\r\n"): ("CLEAN", HEAD, False),
             record(ruling="schema"): ("CLEAN", HEAD, True),
             record("BLOCK", "behaviour, public-api"): ("BLOCK", HEAD, True),
@@ -108,13 +109,24 @@ class Records(unittest.TestCase):
             good.replace("Verdict: ", "Verdict:"), good.replace("Verdict: ", "Verdict:  "),
             good.replace("Head", "head"), good.replace("\nHead", "\n\nHead"), good.replace("Verdict", "verdict"), good.replace("\u00b7", "-"), good.replace(" \u00b7 ruling: none", ""),
             *(record(word) for word in ("clean", "CLEAN_", "CLEAN with doubts", "CLEAN with nits, after the fix", "CLEAN. Wait", "BLOCKED", "incomplete", "~~CLEAN~~", "CLEAN | BLOCK")),
-            *(record(ruling=kind) for kind in ("", "none, schema", "schema, none", "none.", "None", "none needed", "<kind>", "schema,behaviour", "schema or default", "schema, ")),
+            *(record(ruling=kind) for kind in ("", "none.", "None", "none needed", "<kind>")),
             "```\n" + good + "\n```", "<!-- " + good + " -->", "> " + good, "    " + good, "- [x] " + good,
         ):  # fmt: skip
             with self.subTest(text=text):
                 self.assertEqual(self.read(text), (None, None, False))
                 self.assertEqual(self.read(comment(good), comment(text, 2)), (None, None, False))
                 self.assertEqual(self.read(comment(good), comment(text, 2), comment(good, 3)), ("CLEAN", HEAD, False))
+
+    def test_a_kind_in_any_form_holds(self):
+        good = record()
+        for text in (
+            *(record(ruling=kind) for kind in ("none, schema", "schema, none", "schema,behaviour", "schema or default", "schema, ", "Schema", "`schema`")),
+            f"Verdict: BLOCK\nHead {HEAD}\nruling: behaviour", "Verdict: CLEAN - ruling: schema", record(ruling="schema", head=HEAD[:9]), "**Ruling:** schema",
+            "the ruling: schema", "> ruling: schema",
+        ):  # fmt: skip
+            with self.subTest(text=text):
+                self.assertEqual(self.read(comment(good), comment(text, 2)), (None, None, True))
+                self.assertEqual(self.read(comment(text), comment(good, 2)), ("CLEAN", HEAD, True))
 
     def test_a_second_verdict_line_is_unclear(self):
         for line in ("Verdict: BLOCK", "verdicts differ", "**Verdict** later", "- [x] Verdict: BLOCK", "- [ ] verdict", "1. Verdict", "## _Verdict_", "<b>Verdict</b>", "<!-- Verdict: BLOCK -->",
@@ -130,7 +142,7 @@ class Records(unittest.TestCase):
         def after(text):
             return self.read(comment(record()), comment(text, 2))[0]
 
-        for text in ("This is a BLOCK.", "Do not merge.", "The verdict is fine", "the ruling: schema", "Decision on the choice: keep it", f"Head {OTHER}", "verdict" + "x" * 41 + ":", "Verdict", "", None):
+        for text in ("This is a BLOCK.", "Do not merge.", "The verdict is fine", "the ruling: none", "Decision on the choice: keep it", f"Head {OTHER}", "verdict" + "x" * 41 + ":", "Verdict", "", None):
             self.assertEqual(after(text), "CLEAN", text)
         for text in ("Red-team verdict: BLOCK", "The VERDICT of this round - later", "verdict\n: BLOCK", "Verdict \u2014 BLOCK", "Verdict \u2013 BLOCK", "> Verdict: CLEAN", "verdict" + "x" * 40 + ":",
                      "ruling: schema", "Wait.\n**Ruling:** none", "- [x] ruling:", "> ruling: schema"):  # fmt: skip
@@ -726,6 +738,9 @@ class Workflow(unittest.TestCase):
             self.assertEqual(WORKFLOW.count(text), 1, text)
         self.assertEqual(re.findall(r"(?m)^  (\w+):$", WORKFLOW[WORKFLOW.index("\njobs:"):]), ["evaluate"])
         self.assertNotIn("matrix", WORKFLOW)
+        self.assertEqual(re.findall(r"(?m)^ *permissions:.*\n((?: {6}\S.*\n)*)", WORKFLOW), ["", "      checks: write\n      contents: read\n      issues: read\n      pull-requests: read\n"])
+        for text in ("permissions: {}\n", "      github.ref == 'refs/heads/main'\n      && (", "persist-credentials: false\n", '        run: python3 -I scripts/merge_checks/merge_checks.py --pr "$PR" --mode "$MODE" --write\n', "run: "):
+            self.assertEqual(WORKFLOW.count(text), 1, text)
         self.assertNotIn("pull_request_target", WORKFLOW)
 
     def test_no_step_can_turn_main_red(self):

@@ -59,6 +59,8 @@ RECORD = re.compile(rf"Verdict: (CLEAN|BLOCK|CLEAN with nits) \u00b7 ruling: (no
 MARKUP = re.compile(r"\[x\]|</?\w[^<>]*>", re.I)  # a ticked task and an HTML tag: markup that holds letters
 VERDICT_LINE = re.compile(r"[\W\d_]*verdict", re.I)
 RULING_LINE = re.compile(r"[\W\d_]*ruling[*_`]*:", re.I)
+# A kind on the same line as `ruling:`, in any form. Reading one too many only holds the pull request.
+NAMED_KIND = re.compile(r"\bruling[*_`]*:[ \t*_`]*(?:none[ \t*_`]*,[ \t*_`]*)?(?!none\b)\w", re.I)
 VERDICT_LIKE = re.compile(r"verdict.{0,40}?[:\u2013\u2014-]", re.I | re.S)
 SAFE_PATH = re.compile(r"[\w./+-]{1,200}", re.A)
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -79,17 +81,19 @@ def parse_record(body):
     """One comment as {word, sha, ruling}, or None for an ordinary comment.
 
     `word` is CLEAN, BLOCK or None. None is an unclear record: a verdict in another form, or a second verdict beside
-    a proper one. It counts as the newest record, so the check waits. `ruling` is True when a proper record names a kind.
+    a proper one. It counts as the newest record, so the check waits. `ruling` is True when the comment names a kind,
+    in any form: a record in an older form still holds the pull request.
     """
     body = (body or "").replace("\r\n", "\n")
     match = RECORD.match(body)
+    ruling = bool(NAMED_KIND.search(body))
     lines = [MARKUP.sub("", line) for line in body.split("\n")]
     if match:
         # Quoted lines are the words of another text. A line in a code block or an HTML comment counts.
         second = any(VERDICT_LINE.match(line) for line in lines[1:] if not line.lstrip().startswith(">"))
-        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": match[2] != "none"}
-    if VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
-        return {"word": None, "sha": None, "ruling": False}
+        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling}
+    if ruling or VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
+        return {"word": None, "sha": None, "ruling": ruling}
     return None
 
 

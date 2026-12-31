@@ -260,11 +260,11 @@ Reviewer: ...
 
 How comments are read:
 
-- **Rest of a record:** it is not read, with one exception. A second line that starts with the word "verdict" makes the record unclear. Quoted lines do not count.
-- **Unclear record:** any other comment by the maintainer that has "verdict" with a `:` or a dash within 40 characters, or a line that starts with `ruling:`. Quoted text counts here. The check waits until a newer proper record.
+- **Rest of a record:** it is not read, with two exceptions. A kind after `ruling:` counts. A second line that starts with the word "verdict" makes the record unclear. Quoted lines do not count.
+- **Unclear record:** any other comment by the maintainer that has "verdict" with a `:` or a dash within 40 characters, or a line that starts with `ruling:`, or a kind after `ruling:`. Quoted text counts here. The check waits until a newer proper record.
 - **Ordinary comment:** all others. They do nothing, also with the word BLOCK. To stop a PR, post a record with `Verdict: BLOCK`, or add a label that holds.
 - **Order:** the time of the last edit counts, so an edited record becomes the newest. In the same second, the stricter one counts.
-- **Kinds:** a kind in any record holds the PR, also after a newer record without one. The maintainer then merges.
+- **Kinds:** a kind after `ruling:` in any comment by the maintainer holds the PR, also in another form and after a newer record without one. The maintainer then merges.
 - **Reviews:** a review made with GitHub's review feature is not a record. One case counts: `Review verdict` would block while the maintainer's last review requests changes and is not dismissed.
 
 A record covers the head when it names it. It also covers the head when the commit it names, merged with the PR's point of `main`, gives the same files. `engine/CHANGELOG.md` is left out while later commits only add lines to it and none of them starts with `## `.
