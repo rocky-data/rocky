@@ -8,8 +8,8 @@ import { formatBreakingChange } from "./webviews/reviewPanel";
 /** The git ref `rocky plan --semantic` compares with. Passed as `--base`. */
 export const PLAN_BASE_REF = "main";
 
-/** Printed under every verdict, a clean one included. */
-const SCOPE_NOTE =
+/** Shown with every verdict, a clean one included. */
+export const PLAN_SCOPE_NOTE =
   "This check covers the output schema of every model, not changes in row values.";
 
 const SEVERITY_ORDER: Record<BreakingSeverity, number> = {
@@ -77,7 +77,7 @@ export function renderPlanVerdict(v: PlanVerdict): string {
       lines.push(`  [${f.severity}] ${formatBreakingChange(f.change)}`);
     }
   }
-  lines.push(SCOPE_NOTE);
+  lines.push(PLAN_SCOPE_NOTE);
   return lines.map(sqlComment).join("\n");
 }
 

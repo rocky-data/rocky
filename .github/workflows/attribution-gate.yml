@@ -8,8 +8,10 @@ name: attribution-gate
 # public, and a squash merge copies commit messages onto main, where a leaked
 # line cannot be removed without rewriting history. Some agent tools append
 # these lines on their own, so the written rule in AGENTS.md ("Git
-# conventions") needs this backstop. Logic: scripts/attribution_gate.sh,
-# pinned by scripts/tests/attribution-gate.test.sh.
+# conventions") needs this backstop. The PR body alone may end with the exact
+# footer of Claude Code's cloud: the squash
+# message is built from the commits. Logic: scripts/attribution_gate.sh, pinned
+# by scripts/tests/attribution-gate.test.sh.
 
 on:
   # `edited` re-runs the gate when the title or body is fixed, without a new

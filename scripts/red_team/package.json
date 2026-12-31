@@ -1,0 +1,8 @@
+{
+  "name": "rocky-red-team-trial",
+  "private": true,
+  "description": "Pins the review command-line tool for the red-team trial workflow.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.358"
+  }
+}

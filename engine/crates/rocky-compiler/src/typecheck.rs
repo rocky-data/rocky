@@ -7,7 +7,7 @@
 
 use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
 use rocky_sql::lineage::calls_expanding_function;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -255,6 +255,47 @@ impl<'a> Relations<'a> {
             Reach::Source => self.source(read),
             Reach::Unknown => None,
         }
+    }
+
+    /// The type of `column` when the relation `reader` reaches has several
+    /// columns that differ from it only in case (`N` and `n`) and they do not
+    /// agree. Which one the warehouse reads is not settled by the spelling:
+    /// DuckDB reads the first and stores the later one as `n_1` (#3278).
+    /// The answer keeps a type only when all of them have it, and is nullable
+    /// when any is. `None`: there is nothing to settle, as on a warehouse
+    /// that matches names as spelled.
+    pub(crate) fn case_twins(
+        &self,
+        reader: &str,
+        read: &str,
+        column: &str,
+        names: ColumnNames,
+    ) -> Option<(RockyType, bool)> {
+        if names == ColumnNames::AsSpelled {
+            return None;
+        }
+        let mut twins = self
+            .get(reader, read)?
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(column));
+        let first = twins.next()?;
+        let mut same_type = true;
+        let mut nullable = first.nullable;
+        let mut found = false;
+        for twin in twins {
+            found = true;
+            same_type &= twin.data_type == first.data_type;
+            nullable |= twin.nullable;
+        }
+        if !found || (same_type && nullable == first.nullable) {
+            return None;
+        }
+        let data_type = if same_type {
+            first.data_type.clone()
+        } else {
+            RockyType::Unknown
+        };
+        Some((data_type, nullable))
     }
 
     /// The column `column` of what `reader`'s read spelled `read` reaches.
@@ -805,6 +846,7 @@ fn compute_model_typecheck(
 ) -> ModelTypecheckOutput {
     let target = dialects.for_model(model_name);
     let dialect = target.parse_dialect();
+    let names = ColumnNames::of(dialect.with_names);
     let model_start = Instant::now();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     // User-defined functions: installed for this model's inference only.
@@ -815,7 +857,16 @@ fn compute_model_typecheck(
     );
 
     // Extract references from this model's SQL if available.
-    let ref_map = if let Some(model) = model_by_name.get(model_name) {
+    // The `<name>` view over the latest version is skipped: its SQL is
+    // generated, and `file_path` is the version declaration (#3275).
+    let authored = model_by_name.get(model_name).filter(|m| {
+        !m.config
+            .governance
+            .version
+            .as_ref()
+            .is_some_and(rocky_core::model_governance::ModelVersionInfo::is_latest_alias)
+    });
+    let ref_map = if let Some(model) = authored {
         collect_references(
             &model.sql,
             &model.file_path.display().to_string(),
@@ -855,8 +906,9 @@ fn compute_model_typecheck(
                     ArgResolution::Unresolved
                 }
             };
-            let upstream_type = upstream_col
-                .map(|c| (c.data_type.clone(), c.nullable))
+            let upstream_type = relations
+                .case_twins(model_name, &edge.source.model, &edge.source.column, names)
+                .or_else(|| upstream_col.map(|c| (c.data_type.clone(), c.nullable)))
                 .unwrap_or((RockyType::Unknown, true));
 
             match &edge.transform {
@@ -945,22 +997,27 @@ fn compute_model_typecheck(
     // Lineage reads a real `n_1` by its name. In a relation with two columns
     // named `n`, DuckDB may give that name to the later `n` (#3247). Only
     // inference sees that, so it runs for a model that has such a name.
-    let real_rename = Cell::new(false);
+    let notes = InferNotes::default();
+    let has_rename_name = model_by_name
+        .get(model_name)
+        .is_some_and(|m| mentions_rename_suffix(&m.sql))
+        || typed_cols
+            .iter()
+            .any(|col| mentions_rename_suffix(&col.name));
     let mut inference = model_by_name
         .get(model_name)
         .filter(|model| {
             needs_inference
-                || mentions_rename_suffix(&model.sql)
-                || typed_cols
-                    .iter()
-                    .any(|col| mentions_rename_suffix(&col.name))
+                // Only inference sees a `USING` key with no one type (#3278).
+                || sql_mentions_merging_join(&model.sql)
+                || has_rename_name
         })
         .map(|model| {
-            infer_select_types_noting_renames(
+            infer_select_types_noting(
                 &model.sql,
                 &|name| relations.get(model_name, name),
                 target,
-                &real_rename,
+                &notes,
             )
             .ok()
         });
@@ -976,12 +1033,25 @@ fn compute_model_typecheck(
             }
         }
     }
-    let real_rename = real_rename.get() || output_names.has_real_rename();
+    // Inference stops at its first failure, so it may not have read the
+    // repeated name. A failed one cannot rule a rename out (#3277).
+    let unread_rename = has_rename_name && matches!(inference, Some(None));
+    let real_rename = unread_rename || notes.real_rename.get() || output_names.has_real_rename();
+    let untyped_keys = notes.untyped_keys.into_inner();
+    // The same holds for a `USING` or `NATURAL` key: a failed inference may
+    // not have read the join, so no column's lineage type is safe (#3336).
+    let unread_merge = matches!(inference, Some(None))
+        && model_by_name.get(model_name).is_some_and(|m| {
+            sql_mentions_merging_join(&m.sql) && sql_has_merging_join(&m.sql, dialect)
+        });
     let inference = inference.filter(|answer| {
-        real_rename || (needs_inference && (answer.is_some() || !sum_only_inference))
+        real_rename
+            || unread_merge
+            || !untyped_keys.is_empty()
+            || (needs_inference && (answer.is_some() || !sum_only_inference))
     });
     // Lineage may have typed a column from another one.
-    let lineage_is_unsure = renames_columns || real_rename;
+    let lineage_is_unsure = renames_columns || real_rename || unread_merge;
     // Inference was needed and could not answer (a query form it does not
     // read, mismatched set-operation branches). Lineage then holds only a
     // guess, so claim nothing it cannot back: every column is nullable, and a
@@ -1058,6 +1128,20 @@ fn compute_model_typecheck(
                 }
                 continue;
             };
+            // A `*` gives a `USING` key once. Lineage typed it from one
+            // side; the warehouse may give it the other side's type (#3278).
+            if inferred_col.data_type == RockyType::Unknown
+                && untyped_keys.contains(CiStr::new(&col.name))
+            {
+                col.data_type = RockyType::Unknown;
+                col.nullable |= inferred_col.nullable;
+                // The type is unknown, but the two exact non-null answers
+                // below still hold (#3335).
+                if (coalesce || exact_null) && !inferred_col.nullable {
+                    col.nullable = false;
+                }
+                continue;
+            }
             // A `COALESCE` is NULL only when every argument is. Inference
             // reads each argument in the SQL relation scope (outer-join side
             // included), so its non-null answer holds whatever the result
@@ -1412,7 +1496,7 @@ fn compute_model_typecheck(
         // unknown input. That guess must not refuse the model.
         if let rocky_core::models::StrategyConfig::TimeInterval { time_column, .. } =
             &model.config.strategy
-            && !nullability_is_proven(graph, relations, model_name, time_column)
+            && !nullability_is_proven(graph, relations, model_name, time_column, names)
         {
             time_interval_diagnostics.retain(|d| &*d.code != E022);
         }
@@ -1426,7 +1510,7 @@ fn compute_model_typecheck(
         diagnostics.extend(check_merge_key_nullability(
             model,
             &typed_cols,
-            |column| nullability_is_proven(graph, relations, model_name, column),
+            |column| nullability_is_proven(graph, relations, model_name, column, names),
             dialect,
         ));
         diagnostics.extend(crate::snapshot::check_snapshot_strategy(
@@ -5094,6 +5178,7 @@ fn nullability_is_proven(
     relations: Relations<'_>,
     model: &str,
     column: &str,
+    names: ColumnNames,
 ) -> bool {
     let edges = graph.trace_column(model, column);
     if edges.is_empty() {
@@ -5113,9 +5198,18 @@ fn nullability_is_proven(
                 .is_none()
     });
     !reaches_edgeless_column
-        && edges
-            .into_iter()
-            .all(|edge| edge_input_is_known(edge, relations))
+        && edges.into_iter().all(|edge| {
+            // Case twins that disagree prove nothing about either (#3278).
+            relations
+                .case_twins(
+                    &edge.target.model,
+                    &edge.source.model,
+                    &edge.source.column,
+                    names,
+                )
+                .is_none()
+                && edge_input_is_known(edge, relations)
+        })
 }
 
 /// Refine explicit casts by parsing their target types from the model SQL.
@@ -6109,6 +6203,57 @@ fn sql_mentions_set_operation(sql: &str) -> bool {
         })
 }
 
+/// Whether `sql` contains a `USING` or `NATURAL` keyword as a whole word, in
+/// any case. Over-approximates, as [`sql_mentions_set_operation`] does.
+fn sql_mentions_merging_join(sql: &str) -> bool {
+    sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w.eq_ignore_ascii_case("using") || w.eq_ignore_ascii_case("natural"))
+}
+
+/// Whether `sql` has a join with a `USING` or `NATURAL` constraint that
+/// merges its keys, at any depth. A query that does not parse answers `true`.
+fn sql_has_merging_join(sql: &str, dialect: ParseDialect) -> bool {
+    use sqlparser::ast::{Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    fn merges(from: &ast::TableWithJoins) -> bool {
+        from.joins
+            .iter()
+            .any(|join| merging_constraint(&join.join_operator).is_some())
+    }
+    fn body_merges(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(select) => select.from.iter().any(merges),
+            SetExpr::SetOperation { left, right, .. } => body_merges(left) || body_merges(right),
+            // A nested query is visited on its own.
+            _ => false,
+        }
+    }
+
+    struct Finder;
+    impl Visitor for Finder {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+            if body_merges(&query.body) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            match factor {
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } if merges(table_with_joins) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    dialect
+        .parse(sql)
+        .map_or(true, |statements| statements.visit(&mut Finder).is_break())
+}
+
 /// Whether a plain `CAST(x AS target)` can return NULL (or fail) for a
 /// non-null `x` of type `source`.
 ///
@@ -6923,9 +7068,18 @@ impl<'a> From<&'a [TypedColumn]> for RelationRef<'a> {
 pub(crate) struct InferEnv<'e, 'a> {
     pub(crate) lookup: &'e dyn Fn(&str) -> Option<RelationRef<'a>>,
     pub(crate) target: &'e OperandTarget,
+    /// What inference met on the way, whether or not it can answer.
+    pub(crate) notes: Option<&'e InferNotes>,
+}
+
+/// What inference tells its caller beside the columns ([`InferEnv::notes`]).
+#[derive(Default)]
+pub(crate) struct InferNotes {
     /// Set when some relation or join repeats a name and has a real column
     /// DuckDB may rename a later one to ([`WrittenNames::has_real_rename`]).
-    pub(crate) real_rename: Option<&'e Cell<bool>>,
+    real_rename: Cell<bool>,
+    /// The `USING` and `NATURAL` keys that have no one type (#3278).
+    untyped_keys: RefCell<HashSet<CiKey<'static>>>,
 }
 
 fn infer_select_types_with_lookup<'a>(
@@ -6933,16 +7087,16 @@ fn infer_select_types_with_lookup<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
 ) -> Result<SelectInference, String> {
-    infer_select_types_noting_renames(sql, lookup, target, &Cell::new(false))
+    infer_select_types_noting(sql, lookup, target, &InferNotes::default())
 }
 
-/// [`infer_select_types_with_lookup`], which also sets `real_rename` (see
-/// [`InferEnv::real_rename`]), whether or not it can answer.
-fn infer_select_types_noting_renames<'a>(
+/// [`infer_select_types_with_lookup`], which also fills `notes` (see
+/// [`InferEnv::notes`]), whether or not it can answer.
+fn infer_select_types_noting<'a>(
     sql: &str,
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
-    real_rename: &Cell<bool>,
+    notes: &InferNotes,
 ) -> Result<SelectInference, String> {
     let stmts = target
         .parse_dialect()
@@ -6957,7 +7111,7 @@ fn infer_select_types_noting_renames<'a>(
         InferEnv {
             lookup: &relation,
             target,
-            real_rename: Some(real_rename),
+            notes: Some(notes),
         },
     )
 }
@@ -7171,7 +7325,7 @@ fn check_set_branch_types<'a>(
     let env = InferEnv {
         lookup: &relation,
         target,
-        real_rename: None,
+        notes: None,
     };
     let mut walk = SetBranchWalk {
         model_name,
@@ -8104,8 +8258,8 @@ impl WrittenNames {
     /// [`Self::has_real_rename`], noted in `env` when so.
     fn note_real_rename(&self, env: InferEnv<'_, '_>) -> bool {
         let found = self.has_real_rename();
-        if found && let Some(noted) = env.real_rename {
-            noted.set(true);
+        if found && let Some(notes) = env.notes {
+            notes.real_rename.set(true);
         }
         found
     }
@@ -8216,6 +8370,11 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
                 if written.is_unclear(name.as_str()) {
                     key.data_type = RockyType::Unknown;
                     key.nullable = true;
+                }
+                if key.data_type == RockyType::Unknown
+                    && let Some(notes) = env.notes
+                {
+                    notes.untyped_keys.borrow_mut().insert(name.clone());
                 }
             }
         }
@@ -19290,6 +19449,74 @@ mod tests {
         assert_eq!(
             typecheck_over_decimal_t("with v as (values (1)) select sum(x) as c from t group by n"),
             vec![("c".to_string(), RockyType::Int64, true)]
+        );
+    }
+
+    /// The columns of `sources` as the semantic graph reads them.
+    fn external_columns_of(
+        sources: &HashMap<String, Vec<TypedColumn>>,
+    ) -> HashMap<String, Vec<rocky_ir::ColumnInfo>> {
+        sources
+            .iter()
+            .map(|(name, columns)| {
+                let columns = columns
+                    .iter()
+                    .map(|col| rocky_ir::ColumnInfo {
+                        name: col.name.clone(),
+                        data_type: "BIGINT".to_string(),
+                        nullable: col.nullable,
+                    })
+                    .collect();
+                (name.clone(), columns)
+            })
+            .collect()
+    }
+
+    /// #3336: a failed inference (a `VALUES` CTE) may not have read a
+    /// `USING` or `NATURAL` join, so no column keeps one side's type.
+    #[test]
+    fn a_failed_inference_over_a_merging_join_claims_no_type() {
+        let sources = HashMap::from([
+            (
+                "a".to_string(),
+                source_schema(&[("n", RockyType::Int64, false)]),
+            ),
+            (
+                "b".to_string(),
+                source_schema(&[("n", RockyType::String, false)]),
+            ),
+        ]);
+        let typed = |sql: &str| {
+            let project = Project::from_models(vec![make_model("m", sql)]).unwrap();
+            let graph = build_semantic_graph(&project, &external_columns_of(&sources)).unwrap();
+            let result = typecheck_project_for_targets(
+                &graph,
+                &sources,
+                &project.models,
+                None,
+                &TargetDialects::uniform(duckdb()),
+            );
+            result.typed_models["m"]
+                .iter()
+                .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                .collect::<Vec<_>>()
+        };
+        let unclaimed = vec![("n".to_string(), RockyType::Unknown, true)];
+        for query in [
+            "SELECT * FROM a AS l RIGHT JOIN b AS r USING (n)",
+            "SELECT * FROM a AS l NATURAL RIGHT JOIN b AS r",
+            "SELECT n FROM (a AS l RIGHT JOIN b AS r USING (n))",
+            "SELECT * FROM (SELECT * FROM a AS l RIGHT JOIN b AS r USING (n)) AS q",
+        ] {
+            let sql = format!("WITH v AS (VALUES (1)) {query}");
+            assert_eq!(typed(&sql), unclaimed, "{sql}");
+        }
+        // The word alone, with no such join, wipes nothing.
+        let sql = "WITH v AS (VALUES (1)) SELECT n FROM a -- natural key";
+        assert_eq!(
+            typed(sql),
+            vec![("n".to_string(), RockyType::Int64, true)],
+            "{sql}"
         );
     }
 

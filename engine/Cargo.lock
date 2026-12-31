@@ -25,7 +25,8 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "serde",
  "version_check",
@@ -1108,9 +1109,9 @@ dependencies = [
 
 [[package]]
 name = "croner"
-version = "5.1.0"
+version = "5.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ce2669da8c43cfc155b0dd009b7e179e9b38ced20406300f5fe109e7f62d0c1"
+checksum = "2a43a7a5e466026996d96573b8cdec6a2f634375d36c05353a78489409dd3d0f"
 dependencies = [
  "chrono",
  "jiff",
@@ -1721,14 +1722,14 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 6.0.0",
+ "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
@@ -2406,7 +2407,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -2423,9 +2424,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c61a58bdc092eb91bc2b8753f82109b0a317b892cc74da6e56141375da9326b"
+checksum = "061b5844292e0a0d04dd380535a212efb4bf30a8fc1bb08bbef2a91f2dd880fd"
 dependencies = [
  "ahash",
  "bytecount",
@@ -2451,9 +2452,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-graph"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5e5b98294f58c524d65562fed8c6d50c6326f4d85bccebe2407e96a004a393"
+checksum = "562c65aecec1eaa9953d8e7bda8d1c45a62f99a25604bd40d7fb25013c9f185d"
 dependencies = [
  "ahash",
  "jsonschema-value",
@@ -2463,18 +2464,18 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f85528c391db0b0197f06b8ebae6e75896619651f94af94d0328488bbda0cad5"
+checksum = "5b5be83ca0dc377cc2faa38cfe82265c72a27fb84f520c86f0c3840624320b45"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a339befdd8d68a7f4c4d0a68cd31daf31808a292395a9a48d193c7cd02fa066"
+checksum = "19679c4dfd7c10a27432b8159b09c5ab068b16e3f4d345553923cf52b5faaec2"
 dependencies = [
  "ahash",
  "bytecount",
@@ -2492,7 +2493,7 @@ checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "pem",
  "serde",
@@ -2600,9 +2601,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libduckdb-sys"
@@ -2817,9 +2818,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.4"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "log",
@@ -3559,7 +3560,7 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "lru-slab",
  "rand 0.10.3",
  "rand_pcg",
@@ -3605,9 +3606,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
@@ -3636,7 +3637,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
 dependencies = [
  "chacha20",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
 
@@ -3805,9 +3806,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcf808dd79a497cf7fac45f1035de324b0a5e2b1da251f63bc7aef1590e6fd5"
+checksum = "99d1575e5d3d1e095cf0ef4921d921074813f9599aa22ce3b2b9ed70a07d7c2d"
 dependencies = [
  "ahash",
  "fluent-uri 0.4.1",
@@ -3907,9 +3908,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.16.0"
+version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
+checksum = "7c873a454021a27fbfcb2f04c63f8d1fae9998d3f0b3eff277795ed78794ffcf"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3938,9 +3939,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.16.0"
+version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a56cadc8545b7f9a7e68a544a35da53bbed24a8c23a36720a3fbbe128292c4f"
+checksum = "80492819308ea886d698c5a48eef8a717dbf54e8532ee02a81f904ed6cadae64"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -3951,7 +3952,7 @@ dependencies = [
 
 [[package]]
 name = "rocky"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3983,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-adapter-sdk"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3998,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-ai"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "chrono",
  "indexmap",
@@ -4022,7 +4023,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-airbyte"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4041,7 +4042,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-bigquery"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4069,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-cache"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "redis",
  "rocky-secret-registry",
@@ -4082,7 +4083,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-catalog-core"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "async-trait",
  "rocky-secret-registry",
@@ -4094,7 +4095,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-cli"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4174,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-clickhouse"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4193,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-compiler"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4224,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-core"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4283,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-databricks"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4310,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-duckdb"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4329,7 +4330,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-engine"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4348,7 +4349,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-fivetran"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -4379,7 +4380,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-fulfill"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4399,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-iceberg"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4425,7 +4426,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-ir"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -4438,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-lang"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "logos",
  "miette",
@@ -4450,7 +4451,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-lsp"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "rocky-server",
  "rustls",
@@ -4459,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-mcp"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4490,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-observe"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "chrono",
  "opentelemetry",
@@ -4509,7 +4510,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-postgres"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4529,18 +4530,18 @@ dependencies = [
 
 [[package]]
 name = "rocky-secret-registry"
-version = "1.98.0"
+version = "1.99.0"
 
 [[package]]
 name = "rocky-server"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "anyhow",
  "axum",
  "blake3",
  "chrono",
  "futures",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "indexmap",
  "libc",
  "notify",
@@ -4569,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-snowflake"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4596,7 +4597,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-spark"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4617,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-sql"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "miette",
  "regex",
@@ -4631,7 +4632,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-sqlserver"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4651,7 +4652,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-trino"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4688,7 +4689,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-wasm"
-version = "1.98.0"
+version = "1.99.0"
 dependencies = [
  "rocky-lang",
  "rocky-sql",
@@ -5431,7 +5432,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5474,22 +5475,23 @@ checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -5615,19 +5617,18 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -6186,7 +6187,7 @@ version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "rand 0.10.3",
  "wasm-bindgen",

@@ -14,6 +14,7 @@
 //! - **Semantic Tokens** — syntax highlighting for models, columns, functions
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,6 +31,7 @@ use tracing::info;
 
 use rocky_compiler::compile::{CompileResult, CompilerConfig};
 use rocky_compiler::typecheck::RefLocation;
+use rocky_core::physical_edges::same_identifier;
 use rocky_lang::incremental::{RockyDatabase, SourceFile, read_source};
 
 use crate::schema_cache_throttle::SchemaCacheThrottle;
@@ -1551,6 +1553,9 @@ impl RockyLsp {
             client.publish_diagnostics(uri, diags, None).await;
         }
         *store.write().await = Some(result);
+        published
+            .behind_failure
+            .store(after_failure, Ordering::SeqCst);
         published.stores.fetch_add(1, Ordering::SeqCst);
         // A failure recorded since the last store kept its files, and this
         // result may not have them: it is older than the failure, or it took
@@ -1647,17 +1652,77 @@ impl RockyLsp {
         }
     }
 
-    /// Convert a RefLocation to an LSP Location.
-    fn ref_to_location(r: &RefLocation) -> Option<Location> {
-        let uri = Url::from_file_path(&r.file).ok()?;
-        let line = r.line.saturating_sub(1) as u32;
-        Some(Location {
-            uri,
-            range: Range::new(
-                Position::new(line, r.col as u32),
-                Position::new(line, r.end_col as u32),
-            ),
+    /// The open buffer for `file`, under the URI the client opened it with.
+    ///
+    /// Matched by path: a client can encode a URI another way than
+    /// [`Url::from_file_path`] does, such as `%40` for `@`.
+    async fn open_document(&self, file: &Path) -> Option<(Url, String)> {
+        self.documents.read().await.iter().find_map(|(key, text)| {
+            let uri = Url::parse(key).ok()?;
+            let path = uri.to_file_path().ok()?;
+            same_file(&path, file).then(|| (uri, text.clone()))
         })
+    }
+
+    /// An open `.sql` or `.rocky` file whose unsaved text names `name`.
+    ///
+    /// The compiler reads saved files, so a mention typed since the last save
+    /// has no reference in `result`. An unsaved change that leaves the
+    /// compiled SQL as it is does not count.
+    async fn unsaved_mention(&self, result: &CompileResult, name: &str) -> Option<PathBuf> {
+        let open: Vec<(PathBuf, String)> = self
+            .documents
+            .read()
+            .await
+            .iter()
+            .filter(|(_, text)| {
+                text.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word.eq_ignore_ascii_case(name))
+            })
+            .filter_map(|(key, text)| {
+                let path = Url::parse(key).ok()?.to_file_path().ok()?;
+                let is_model_file = path.extension().is_some_and(|e| e == "sql" || e == "rocky");
+                is_model_file.then(|| (path, text.clone()))
+            })
+            .collect();
+        for (path, text) in open {
+            let saved = tokio::fs::read_to_string(&path).await.ok();
+            let compiled = || {
+                result.project.models.iter().any(|m| {
+                    authored_sql_start(&text, &m.sql).is_some() && same_file(&m.file_path, &path)
+                })
+            };
+            if saved.as_ref() != Some(&text) && !compiled() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Where the reference `r` to `name` is in the file that holds it.
+    ///
+    /// `r` is a position in the compiled SQL, which is not always the text of
+    /// the file (#3275). `None` when `name` has no known place in the file.
+    async fn locate_ref(
+        &self,
+        result: &CompileResult,
+        r: &RefLocation,
+        name: &str,
+    ) -> Option<Location> {
+        let model = result
+            .project
+            .models
+            .iter()
+            .find(|m| m.file_path == r.file)?;
+        let (uri, document) = match self.open_document(&r.file).await {
+            Some(open) => open,
+            None => (
+                Url::from_file_path(&r.file).ok()?,
+                tokio::fs::read_to_string(&r.file).await.ok()?,
+            ),
+        };
+        let range = ref_range(&document, &model.sql, r, name)?;
+        Some(Location { uri, range })
     }
 
     /// Compute pre-delta semantic tokens for a model, using the cache
@@ -2021,12 +2086,18 @@ impl LanguageServer for RockyLsp {
         }
     }
 
-    async fn did_close(&self, _params: DidCloseTextDocumentParams) {
-        // Intentionally do NOT evict the salsa `SourceFile` or the
-        // `self.documents` cache. Re-opening the same file is the
-        // common case for a re-launched editor session, and keeping
-        // the entry means `parse_file` stays warm across the close /
-        // re-open round-trip. The salsa storage cost is one
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        // The buffer is gone, and the file can now change on disk without
+        // a `didChange`, so later reads of it go to disk.
+        self.documents
+            .write()
+            .await
+            .remove(&params.text_document.uri.to_string());
+
+        // Intentionally do NOT evict the salsa `SourceFile`. Re-opening
+        // the same file is the common case for a re-launched editor
+        // session, and keeping the entry means `parse_file` stays warm
+        // across the close / re-open round-trip. The salsa storage cost is one
         // memoized `Arc<RockyFile>` per file — bounded by the
         // workspace size, not by editing churn.
     }
@@ -2567,7 +2638,10 @@ impl LanguageServer for RockyLsp {
 
         // Check if it's a model name
         if let Some(refs) = ref_map.model_refs.get(&word) {
-            let locations: Vec<Location> = refs.iter().filter_map(Self::ref_to_location).collect();
+            let mut locations = Vec::new();
+            for r in refs {
+                locations.extend(self.locate_ref(result, r, &word).await);
+            }
             if !locations.is_empty() {
                 return Ok(Some(locations));
             }
@@ -2577,7 +2651,9 @@ impl LanguageServer for RockyLsp {
         let mut locations = Vec::new();
         for ((_, col_name), refs) in &ref_map.column_refs {
             if col_name == &word {
-                locations.extend(refs.iter().filter_map(Self::ref_to_location));
+                for r in refs {
+                    locations.extend(self.locate_ref(result, r, &word).await);
+                }
             }
         }
         if !locations.is_empty() {
@@ -2645,40 +2721,87 @@ impl LanguageServer for RockyLsp {
             .and_then(|t| Self::word_at_position(t, pos.line, pos.character));
         let Some(word) = word else { return Ok(None) };
 
-        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
-
-        // Check if renaming a model
-        if let Some(refs) = ref_map.model_refs.get(&word) {
-            for r in refs {
-                if let Ok(file_uri) = Url::from_file_path(&r.file) {
-                    let line = r.line.saturating_sub(1) as u32;
-                    changes.entry(file_uri).or_default().push(TextEdit {
-                        range: Range::new(
-                            Position::new(line, r.col as u32),
-                            Position::new(line, r.end_col as u32),
-                        ),
-                        new_text: new_name.clone(),
-                    });
-                }
-            }
+        // The result does not hold the whole project: a reader it lacks would
+        // keep the old name, and a model it lacks would pass for a column.
+        if refused_a_model(result) || self.published_files.behind_failure() {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "cannot rename `{word}`: the project does not compile, so some references are \
+                 not known. Fix the reported errors, then rename again"
+            )));
         }
 
-        // Also rename column references
-        for ((_, col_name), refs) in &ref_map.column_refs {
-            if col_name == &word {
-                for r in refs {
-                    if let Ok(file_uri) = Url::from_file_path(&r.file) {
-                        let line = r.line.saturating_sub(1) as u32;
-                        changes.entry(file_uri).or_default().push(TextEdit {
-                            range: Range::new(
-                                Position::new(line, r.col as u32),
-                                Position::new(line, r.end_col as u32),
-                            ),
-                            new_text: new_name.clone(),
-                        });
-                    }
-                }
-            }
+        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+
+        // A column can share the model's name, so a model rename edits only the
+        // references to the model. The compiler can bind a reference that is
+        // written in another letter case, so this ignores case as it does.
+        let is_model = result
+            .project
+            .models
+            .iter()
+            .any(|m| same_identifier(&m.config.name, &word, false));
+        let refs: Vec<&RefLocation> = if is_model {
+            ref_map
+                .model_refs
+                .get(&word)
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            ref_map
+                .column_refs
+                .iter()
+                .filter(|((_, col_name), _)| col_name == &word)
+                .flat_map(|(_, refs)| refs)
+                .collect()
+        };
+
+        if is_model && let Some(file) = self.unsaved_mention(result, &word).await {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "cannot rename `{word}`: {} has unsaved changes and names it. Save the file, \
+                 then rename again",
+                file.display()
+            )));
+        }
+
+        // The compiler does not record every place that names a model.
+        if let Some(file) = untracked_mention(result, &word) {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "cannot rename `{word}`: {} names it in a place the rename cannot edit (a \
+                 quoted name, a subquery, a `UNION` branch, a CTE, a table qualifier, or a \
+                 column or alias with the model's name)",
+                file.display()
+            )));
+        }
+
+        for r in refs {
+            // A rename that skips a reference leaves the project broken, so
+            // one unplaced reference refuses the whole rename.
+            let Some(location) = self.locate_ref(result, r, &word).await else {
+                return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                    "cannot rename `{word}`: a reference in {} has no known place in the file \
+                     (a `.rocky` model, a macro or variable, a quoted name, or a change not yet \
+                     compiled)",
+                    r.file.display()
+                )));
+            };
+            changes.entry(location.uri).or_default().push(TextEdit {
+                range: location.range,
+                new_text: new_name.clone(),
+            });
+        }
+
+        // The cursor can be on a column with the model's name.
+        let on_reference = changes.get(uri).is_some_and(|edits| {
+            edits
+                .iter()
+                .any(|e| e.range.start <= pos && pos <= e.range.end)
+        });
+        if is_model && !on_reference {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "cannot rename `{word}` from here: it is the name of a model, and the cursor is \
+                 not on a SQL reference to that model"
+            )));
         }
 
         if changes.is_empty() {
@@ -4097,6 +4220,11 @@ fn top_level_select(statement: &Statement) -> Option<&ast::Select> {
     }
 }
 
+/// Whether two paths name one file, also through a symbolic link.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+}
+
 /// The byte offset in `document` where the compiled `sql` begins, when the
 /// document holds it verbatim: trimmed, or as the body under `---toml`
 /// frontmatter.
@@ -4113,6 +4241,118 @@ fn authored_sql_start(document: &str, sql: &str) -> Option<usize> {
     };
     // `body` is a slice of `document`.
     (body == sql).then(|| body.as_ptr() as usize - document.as_ptr() as usize)
+}
+
+/// The range of `name` in `document`, for a reference `r` into the compiled
+/// `sql`. `r` counts lines and characters from 1, as `sqlparser` does.
+///
+/// `None` when `document` does not hold `sql` verbatim, or does not hold
+/// `name` at that place.
+fn ref_range(document: &str, sql: &str, r: &RefLocation, name: &str) -> Option<Range> {
+    let sql_start = authored_sql_start(document, sql)?;
+    let mut lines = sql.split_inclusive('\n');
+    let before: usize = lines
+        .by_ref()
+        .take(r.line.checked_sub(1)?)
+        .map(str::len)
+        .sum();
+    let (column, _) = lines.next()?.char_indices().nth(r.col.checked_sub(1)?)?;
+    let start = sql_start + before + column;
+    let end = start + name.len();
+    if document.get(start..end)? != name {
+        return None;
+    }
+    Some(Range::new(
+        position_at(document, start)?,
+        position_at(document, end)?,
+    ))
+}
+
+/// The first authored model whose SQL can name the model `name` in a place
+/// with no recorded reference to it. `None` when `name` is not a model.
+///
+/// Read from the tokens, so no SQL shape is left out. A name after `AS` is an
+/// alias, and one qualified by another schema is another table. A recorded
+/// column of that name is a column where the SQL does not read the model.
+/// Where it does, the name can be the whole row of the model.
+fn untracked_mention<'a>(result: &'a CompileResult, name: &str) -> Option<&'a Path> {
+    let models = &result.project.models;
+    let target = models.iter().find(|m| m.config.name == name)?;
+    let schema = &target.config.target.schema;
+    let ref_map = &result.type_check.reference_map;
+    let model_refs = || ref_map.model_refs.get(name).into_iter().flatten();
+    let readers: HashSet<&Path> = model_refs().map(|r| r.file.as_path()).collect();
+    let columns = ref_map
+        .column_refs
+        .iter()
+        .filter(|((_, column), _)| column.eq_ignore_ascii_case(name))
+        .flat_map(|(_, refs)| refs)
+        .filter(|r| !readers.contains(r.file.as_path()));
+    let known: HashSet<(&Path, usize, usize)> = model_refs()
+        .chain(columns)
+        .map(|r| (r.file.as_path(), r.line, r.col))
+        .collect();
+
+    let authored = models.iter().filter(|m| {
+        // The generated latest-version view has no text to edit (#3275).
+        !m.config
+            .governance
+            .version
+            .as_ref()
+            .is_some_and(rocky_core::model_governance::ModelVersionInfo::is_latest_alias)
+    });
+    for model in authored {
+        let dialect = result
+            .project
+            .target_dialects
+            .parse_dialect(&model.config.name);
+        let file = model.file_path.as_path();
+        let Ok(tokens) = dialect.tokenize(&model.sql) else {
+            return Some(file);
+        };
+        let tokens: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        for (i, token) in tokens.iter().enumerate() {
+            let Token::Word(word) = &token.token else {
+                continue;
+            };
+            // BigQuery can quote a dotted name as one word: `schema.table`.
+            let (inner_qualifier, last) = match word.value.rsplit_once('.') {
+                Some((qualifier, last)) => (Some(qualifier), last),
+                None => (None, word.value.as_str()),
+            };
+            if !last.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let before = i.checked_sub(1).map(|p| &tokens[p].token);
+            if matches!(before, Some(Token::Word(w)) if w.keyword == Keyword::AS) {
+                continue;
+            }
+            let qualifier = match (inner_qualifier, before) {
+                (Some(qualifier), _) => Some(qualifier),
+                (None, Some(Token::Period)) => {
+                    Some(match i.checked_sub(2).map(|p| &tokens[p].token) {
+                        Some(Token::Word(q)) => q.value.as_str(),
+                        _ => "",
+                    })
+                }
+                _ => None,
+            };
+            if let Some(qualifier) = qualifier {
+                let last = qualifier.rsplit('.').next().unwrap_or(qualifier);
+                if !last.eq_ignore_ascii_case(schema) {
+                    continue;
+                }
+            }
+            let start = token.span.start;
+            if !known.contains(&(file, start.line as usize, start.column as usize)) {
+                return Some(file);
+            }
+        }
+    }
+    None
 }
 
 /// The LSP position of byte `offset` in `text`.
@@ -5700,6 +5940,10 @@ struct PublishedDiagnostics {
     stores: std::sync::atomic::AtomicU64,
     /// Held across a whole publication. Only publishers take it.
     state: Mutex<PublishedState>,
+    /// A compile newer than the stored result failed, so that result can be
+    /// older than the files. Written under `state`; an atomic because a
+    /// client handler must not wait for that lock.
+    behind_failure: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -5752,7 +5996,15 @@ impl PublishedDiagnostics {
         let mut last = self.state.lock().await;
         last.failed = last.failed.max(generation);
         last.failed_since_store = true;
+        if last.failed > last.generation {
+            self.behind_failure.store(true, Ordering::SeqCst);
+        }
         self.stores.load(Ordering::SeqCst) != stores_at_start
+    }
+
+    /// Whether a compile newer than the stored result failed.
+    fn behind_failure(&self) -> bool {
+        self.behind_failure.load(Ordering::SeqCst)
     }
 }
 
@@ -8359,6 +8611,486 @@ mod tests {
             cast_targets: Arc::default(),
             watch_registration: Arc::default(),
         }
+    }
+
+    /// The compile the server runs: a model whose SQL does not parse is
+    /// refused alone, not the project.
+    fn compile_as_the_lsp_does(models_dir: &Path) -> CompileResult {
+        rocky_compiler::compile::compile_refusing_unparseable_models(&CompilerConfig {
+            models_dir: models_dir.to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// Compile `files` as a models directory and serve the result.
+    async fn serve_project(files: &[(&str, &str)]) -> (tempfile::TempDir, LspService<RockyLsp>) {
+        use futures::StreamExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (name, text) in files {
+            std::fs::write(tmp.path().join(name), text).unwrap();
+        }
+        let result = compile_as_the_lsp_does(tmp.path());
+
+        let (service, mut socket) = LspService::new(test_lsp);
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let server = service.inner();
+        *server.compile_result.write().await = Some(result);
+        server.init_done.store(true, Ordering::SeqCst);
+        (tmp, service)
+    }
+
+    /// Ask for a rename and the references of the model name the cursor is on
+    /// in the open buffer `text` of `uri`.
+    async fn rename_at(
+        server: &RockyLsp,
+        uri: Url,
+        text: &str,
+    ) -> (
+        tower_lsp::jsonrpc::Result<Option<WorkspaceEdit>>,
+        Vec<Location>,
+    ) {
+        let (line, column) = text
+            .lines()
+            .enumerate()
+            .find_map(|(i, l)| Some((i, l.find("orders_v1")?)))
+            .unwrap();
+        server
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), text.to_string());
+        let at = TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri },
+            position: Position::new(line as u32, column as u32),
+        };
+        let edit = server
+            .rename(RenameParams {
+                text_document_position: at.clone(),
+                new_name: "sales".to_string(),
+                work_done_progress_params: Default::default(),
+            })
+            .await;
+        let references = server
+            .references(ReferenceParams {
+                text_document_position: at,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: ReferenceContext {
+                    include_declaration: false,
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        (edit, references)
+    }
+
+    /// [`rename_at`] on `reader.sql` as it is on disk.
+    async fn rename_in_project(
+        files: &[(&str, &str)],
+    ) -> (
+        tempfile::TempDir,
+        tower_lsp::jsonrpc::Result<Option<WorkspaceEdit>>,
+        Vec<Location>,
+    ) {
+        let (tmp, service) = serve_project(files).await;
+        let reader = tmp.path().join("reader.sql");
+        let uri = Url::from_file_path(&reader).unwrap();
+        let text = std::fs::read_to_string(&reader).unwrap();
+        let (edit, references) = rename_at(service.inner(), uri, &text).await;
+        (tmp, edit, references)
+    }
+
+    /// A buffer is found when the client encodes its URI another way, so
+    /// unsaved text refuses the rename and an edit keeps the client's URI.
+    #[tokio::test]
+    async fn rename_reads_the_open_buffer_under_the_clients_uri() {
+        let (tmp, service) = serve_project(&VERSIONED_PROJECT).await;
+        let plain = Url::from_file_path(tmp.path().join("reader.sql")).unwrap();
+        let encoded = Url::parse(&plain.as_str().replace("reader.sql", "%72eader.sql")).unwrap();
+        assert_ne!(plain, encoded);
+
+        let saved = "SELECT id FROM orders_v1\n";
+        let (edit, _) = rename_at(service.inner(), encoded.clone(), saved).await;
+        let changes = edit.unwrap().unwrap().changes.unwrap();
+        assert_eq!(changes.keys().collect::<Vec<_>>(), [&encoded]);
+
+        let unsaved = "SELECT id, id AS unsaved FROM orders_v1\n";
+        let (edit, references) = rename_at(service.inner(), encoded, unsaved).await;
+        assert!(edit.is_err(), "{edit:?}");
+        assert!(references.is_empty(), "{references:?}");
+    }
+
+    /// A closed file is read from disk, not from its last buffer.
+    #[tokio::test]
+    async fn rename_reads_a_closed_file_from_disk() {
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push(("other.sql", "SELECT id FROM orders_v1\n"));
+        files.push(("other.toml", ""));
+        let (tmp, service) = serve_project(&files).await;
+        let server = service.inner();
+        let other = Url::from_file_path(tmp.path().join("other.sql")).unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: other.clone(),
+                    language_id: "sql".to_string(),
+                    version: 1,
+                    text: "SELECT 0 AS stale\n".to_string(),
+                },
+            })
+            .await;
+        server
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: other },
+            })
+            .await;
+
+        let reader = Url::from_file_path(tmp.path().join("reader.sql")).unwrap();
+        let (edit, references) = rename_at(server, reader, "SELECT id FROM orders_v1\n").await;
+        assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 2);
+        assert_eq!(references.len(), 2, "{references:?}");
+    }
+
+    /// A refused model is not in the compile result, and neither is a model
+    /// that reads it. A rename would leave the old name in those files.
+    #[tokio::test]
+    async fn rename_is_refused_while_a_reader_is_refused() {
+        for (broken, mid) in [
+            // A valid reader of the refused model names the renamed one.
+            (
+                "SELECT id FROM (\n",
+                "SELECT b.id FROM broken AS b JOIN orders_v1 AS o ON b.id = o.id\n",
+            ),
+            // The refused model itself names it.
+            ("SELECT id FROM orders_v1 WHERE (\n", "SELECT 1 AS id\n"),
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.extend([
+                ("broken.sql", broken),
+                ("broken.toml", ""),
+                ("mid.sql", mid),
+                ("mid.toml", ""),
+            ]);
+            let (_tmp, edit, _) = rename_in_project(&files).await;
+            let error = edit.expect_err(broken);
+            assert!(error.message.contains("does not compile"), "{error:?}");
+        }
+    }
+
+    /// The renamed model is refused, so its name is not a model's in the
+    /// compile result. The column of that name in `other.sql` is not edited.
+    #[tokio::test]
+    async fn rename_is_refused_while_the_renamed_model_is_refused() {
+        let (_tmp, edit, _) = rename_in_project(&[
+            VERSIONED_PROJECT[0],
+            ("orders_v1.sql", "SELECT id FROM (\n"),
+            ("orders_v1.toml", ""),
+            ("reader.sql", "SELECT id FROM orders_v1\n"),
+            ("reader.toml", ""),
+            ("other.sql", "SELECT orders_v1 FROM raw.t\n"),
+            ("other.toml", ""),
+        ])
+        .await;
+        let error = edit.unwrap_err();
+        assert!(error.message.contains("does not compile"), "{error:?}");
+    }
+
+    /// A compile that fails as a whole, such as on a `.rocky` syntax error,
+    /// leaves the older result stored. It can lack a reference added since.
+    /// The next stored result allows the rename again.
+    #[tokio::test]
+    async fn rename_is_refused_after_a_failed_compile() {
+        let text = "SELECT id FROM orders_v1\n";
+        let (tmp, service) = serve_project(&VERSIONED_PROJECT).await;
+        let server = service.inner();
+        *server.models_dir.write().await = Some(tmp.path().display().to_string());
+        let reader = Url::from_file_path(tmp.path().join("reader.sql")).unwrap();
+
+        let broken = tmp.path().join("broken.rocky");
+        std::fs::write(&broken, "from orders_v1\nselect {\n").unwrap();
+        server.recompile().await;
+        let (edit, _) = rename_at(server, reader.clone(), text).await;
+        let error = edit.unwrap_err();
+        assert!(error.message.contains("does not compile"), "{error:?}");
+
+        std::fs::remove_file(&broken).unwrap();
+        server.recompile().await;
+        let (edit, _) = rename_at(server, reader, text).await;
+        assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 1);
+    }
+
+    /// A mention typed in another open file and not saved is in no compile
+    /// result, so the rename would miss it.
+    #[tokio::test]
+    async fn rename_is_refused_when_unsaved_text_names_the_model() {
+        let text = "SELECT id FROM orders_v1\n";
+        let saved = "SELECT id FROM raw.t\n";
+        for (file, unsaved, refused) in [
+            ("other.sql", text, true),
+            ("other.sql", "SELECT id FROM ORDERS_V1\n", true),
+            // A file that is not on disk yet.
+            ("new.sql", text, true),
+            ("new.rocky", "from orders_v1\nselect { id }\n", true),
+            ("other.sql", saved, false),
+            (
+                "other.sql",
+                "SELECT id, 1 AS orders_v10 FROM raw.t\n",
+                false,
+            ),
+            // Not a model's text.
+            ("notes.md", text, false),
+            // The compiled SQL is the same, so its references hold.
+            ("reader.sql", "SELECT id FROM orders_v1\n\n", false),
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.push(("other.sql", saved));
+            files.push(("other.toml", ""));
+            let (tmp, service) = serve_project(&files).await;
+            let server = service.inner();
+            let uri = |name: &str| Url::from_file_path(tmp.path().join(name)).unwrap();
+            server
+                .documents
+                .write()
+                .await
+                .insert(uri(file).to_string(), unsaved.to_string());
+            let reader_text = if file == "reader.sql" { unsaved } else { text };
+            let (edit, _) = rename_at(server, uri("reader.sql"), reader_text).await;
+            if refused {
+                let error = edit.expect_err(unsaved);
+                assert!(error.message.contains("unsaved"), "{file}: {error:?}");
+                assert!(error.message.contains(file), "{file}: {error:?}");
+            } else {
+                assert_eq!(edit.expect(file).unwrap().changes.unwrap().len(), 1);
+            }
+        }
+    }
+
+    /// A saved `.rocky` file never holds its compiled SQL, so open and saved is
+    /// not unsaved. Its column of the model's name does not stop the rename.
+    #[tokio::test]
+    async fn rename_ignores_a_saved_open_file_with_a_column_of_that_name() {
+        let saved = "from raw_t\nselect { orders_v1 }\n";
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push(("other.rocky", saved));
+        files.push(("other.toml", ""));
+        let (tmp, service) = serve_project(&files).await;
+        let server = service.inner();
+        let uri = |name: &str| Url::from_file_path(tmp.path().join(name)).unwrap();
+        server
+            .documents
+            .write()
+            .await
+            .insert(uri("other.rocky").to_string(), saved.to_string());
+        let (edit, _) = rename_at(server, uri("reader.sql"), "SELECT id FROM orders_v1\n").await;
+        assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 1);
+    }
+
+    /// The compiler records no reference for these, so editing the rest would
+    /// break the project.
+    #[tokio::test]
+    async fn rename_is_refused_when_a_mention_is_not_recorded() {
+        for sql in [
+            "SELECT id FROM \"orders_v1\"\n",
+            "SELECT 1 AS id UNION ALL SELECT id FROM orders_v1\n",
+            "SELECT id FROM (SELECT id FROM orders_v1) t\n",
+            "SELECT orders_v1.id FROM orders_v1\n",
+            "SELECT id FROM main.orders_v1\n",
+            "SELECT id FROM \"main.orders_v1\"\n",
+            "SELECT id FROM \"warehouse.main\".orders_v1\n",
+            // The whole row of the model in some dialects.
+            "SELECT orders_v1 FROM orders_v1\n",
+            "SELECT id AS orders_v1 FROM orders_v1 ORDER BY orders_v1\n",
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.push(("other.sql", sql));
+            files.push(("other.toml", ""));
+            let (_tmp, edit, _) = rename_in_project(&files).await;
+            let error = edit.expect_err(sql);
+            assert!(error.message.contains("other.sql"), "{sql}: {error:?}");
+        }
+    }
+
+    /// An alias and a table of another schema are not mentions of the model.
+    #[tokio::test]
+    async fn rename_ignores_an_alias_and_another_schemas_table() {
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push((
+            "other.sql",
+            "SELECT 1 AS orders_v1, id FROM raw.orders_v1\n",
+        ));
+        files.push(("other.toml", ""));
+        let (_tmp, edit, _) = rename_in_project(&files).await;
+        assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 1);
+    }
+
+    /// A column with the model's name is not a reference to the model.
+    #[tokio::test]
+    async fn rename_of_a_model_leaves_a_column_of_that_name_alone() {
+        for sql in [
+            "SELECT orders_v1 FROM raw.t\n",
+            "SELECT Orders_V1 FROM raw.t\n",
+            "SELECT t.orders_v1 FROM raw.t AS t\n",
+            "SELECT t.orders_v1 FROM orders_v1 AS t\n",
+            "SELECT 1 AS orders_v1, id FROM raw.t ORDER BY orders_v1\n",
+            "SELECT id FROM \"raw.orders_v1\"\n",
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.push(("other.sql", sql));
+            files.push(("other.toml", ""));
+            let (_tmp, edit, _) = rename_in_project(&files).await;
+            let changes = edit.expect(sql).unwrap().changes.unwrap();
+            let mut edited: Vec<(String, Position)> = changes
+                .iter()
+                .flat_map(|(uri, edits)| edits.iter().map(move |e| (uri, e)))
+                .map(|(uri, e)| {
+                    let name = uri.path_segments().unwrap().next_back().unwrap();
+                    (name.to_string(), e.range.start)
+                })
+                .collect();
+            edited.sort();
+            let mut expected = vec![("reader.sql".to_string(), Position::new(0, 15))];
+            if let Some(at) = sql.find("FROM orders_v1") {
+                expected.insert(
+                    0,
+                    ("other.sql".to_string(), Position::new(0, at as u32 + 5)),
+                );
+            }
+            assert_eq!(edited, expected, "{sql}");
+        }
+    }
+
+    /// The cursor is on a column, so the model of that name is not renamed.
+    #[tokio::test]
+    async fn rename_is_refused_on_a_column_with_a_models_name() {
+        for sql in [
+            "SELECT orders_v1 FROM raw.t\n",
+            "SELECT 1 AS orders_v1, id FROM raw.t\n",
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.push(("other.sql", sql));
+            files.push(("other.toml", ""));
+            let (tmp, service) = serve_project(&files).await;
+            let uri = Url::from_file_path(tmp.path().join("other.sql")).unwrap();
+            let (edit, _) = rename_at(service.inner(), uri, sql).await;
+            let error = edit.expect_err(sql);
+            assert!(error.message.contains("the cursor is not on"), "{error:?}");
+        }
+    }
+
+    /// `ORDERS_V1` reads the model `orders_v1`, so it is not renamed as a
+    /// column: that would edit `col.sql` and not the reference.
+    #[tokio::test]
+    async fn rename_is_refused_on_a_model_name_in_another_letter_case() {
+        let reader = "SELECT id FROM ORDERS_V1\n";
+        let column = "SELECT ORDERS_V1 FROM raw.t\n";
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push(("cur.sql", reader));
+        files.push(("cur.toml", ""));
+        files.push(("col.sql", column));
+        files.push(("col.toml", ""));
+        let (tmp, service) = serve_project(&files).await;
+        let server = service.inner();
+        for (file, text) in [("cur.sql", reader), ("col.sql", column)] {
+            let uri = Url::from_file_path(tmp.path().join(file)).unwrap();
+            let at = text.find("ORDERS_V1").unwrap() as u32;
+            server
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), text.to_string());
+            let edit = server
+                .rename(RenameParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        position: Position::new(0, at),
+                    },
+                    new_name: "sales".to_string(),
+                    work_done_progress_params: Default::default(),
+                })
+                .await;
+            let error = edit.expect_err(file);
+            assert!(error.message.contains("the cursor is not on"), "{error:?}");
+        }
+    }
+
+    /// A column whose name is not a model's is renamed as before.
+    #[tokio::test]
+    async fn rename_of_a_column_edits_its_recorded_uses() {
+        let sql = "SELECT orders_v1 FROM raw.t WHERE orders_v1 > 1\n";
+        let (tmp, service) = serve_project(&[
+            ("_defaults.toml", VERSIONED_PROJECT[0].1),
+            ("other.sql", sql),
+            ("other.toml", ""),
+        ])
+        .await;
+        let uri = Url::from_file_path(tmp.path().join("other.sql")).unwrap();
+        let (edit, _) = rename_at(service.inner(), uri.clone(), sql).await;
+        let changes = edit.unwrap().unwrap().changes.unwrap();
+        assert_eq!(changes[&uri].len(), 2);
+    }
+
+    const VERSIONED_PROJECT: [(&str, &str); 6] = [
+        (
+            "_defaults.toml",
+            "[target]\ncatalog = \"warehouse\"\nschema = \"main\"\n",
+        ),
+        ("orders.toml", "latest_version = 1\n\n[[versions]]\nv = 1\n"),
+        ("orders_v1.sql", "SELECT 1 AS id\n"),
+        ("orders_v1.toml", ""),
+        ("reader.sql", "SELECT id FROM orders_v1\n"),
+        ("reader.toml", ""),
+    ];
+
+    /// #3275: the `orders` view is generated from `orders.toml`, so a rename
+    /// has nothing to edit there. Every other edit covers the name exactly,
+    /// under frontmatter, a leading blank line and a multi-byte character.
+    #[tokio::test]
+    async fn rename_of_a_versioned_model_leaves_the_declaration_alone() {
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push((
+            "other.sql",
+            "---toml\nname = \"other\"\n---\n\nSELECT 'é😀' AS x, id\nFROM orders_v1\n",
+        ));
+        let (tmp, edit, references) = rename_in_project(&files).await;
+
+        let changes = edit.unwrap().unwrap().changes.unwrap();
+        let mut edited: Vec<String> = Vec::new();
+        for (uri, edits) in &changes {
+            let path = uri.to_file_path().unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(edits.len(), 1, "{name}: {edits:?}");
+            let expected = text.replace("orders_v1", "sales");
+            let Range { start, end } = edits[0].range;
+            assert_eq!(start.line, end.line, "{name}");
+            let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+            let line = &mut lines[start.line as usize];
+            let from = utf16_to_byte_offset(line, start.character as usize);
+            let to = utf16_to_byte_offset(line, end.character as usize);
+            line.replace_range(from..to, &edits[0].new_text);
+            assert_eq!(lines.join("\n"), expected, "{name}");
+            edited.push(name);
+        }
+        edited.sort();
+        assert_eq!(edited, ["other.sql", "reader.sql"]);
+        assert_eq!(references.len(), 2, "{references:?}");
+        drop(tmp);
+    }
+
+    /// A rename that could edit only some references is refused.
+    #[tokio::test]
+    async fn rename_is_refused_when_a_reference_has_no_place_in_its_file() {
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push(("other.rocky", "from orders_v1\nselect { id }\n"));
+        files.push(("other.toml", ""));
+        let (_tmp, edit, references) = rename_in_project(&files).await;
+
+        let error = edit.unwrap_err();
+        assert!(error.message.contains("other.rocky"), "{error:?}");
+        assert_eq!(references.len(), 1, "{references:?}");
     }
 
     /// Under `[state] namespacing = "pipeline"` the CLI reads, and `rocky

@@ -338,6 +338,18 @@ def _validate_governance_override(override: dict | None) -> None:
         )
 
 
+def _is_complete_json_object(stdout: str) -> bool:
+    """Whether ``stdout`` is one complete JSON object, not a cut-off one.
+
+    A process that dies while it writes leaves text that starts with ``{`` but
+    does not parse. That is a failed command, not a partial result.
+    """
+    try:
+        return isinstance(json.loads(stdout), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
 class RockyClient:
     """Typed client over the ``rocky`` CLI binary.
 
@@ -731,8 +743,8 @@ class RockyClient:
             args: CLI arguments after the global flags. ``--config``,
                 ``--state-path`` / ``--state-namespace`` and ``--output json``
                 are inserted automatically by :meth:`_build_cmd`.
-            allow_partial: Return stdout on a non-zero exit when stdout starts
-                with valid JSON (Rocky's partial-success semantics).
+            allow_partial: Return stdout on a non-zero exit when stdout is one
+                complete JSON object (Rocky's partial-success semantics).
             log_callback: Per-stderr-line sink. Defaults to the client's logger
                 (``"rocky: <line>"`` at INFO).
             timeout_seconds: Per-call wall-clock override for the watchdog. When
@@ -745,9 +757,10 @@ class RockyClient:
             RockyTimeoutError: The subprocess exceeded the effective timeout (the
                 per-call ``timeout_seconds`` when given, else the client default).
             ValueError: ``timeout_seconds`` was supplied and non-positive.
-            RockyPartialFailure: Non-zero exit with parseable JSON and
-                ``allow_partial=False``.
-            RockyCommandError: Any other non-zero exit.
+            RockyPartialFailure: Non-zero exit, stdout is one complete JSON
+                object, and ``allow_partial=False``.
+            RockyCommandError: Any other non-zero exit, including one that left
+                cut-off JSON on stdout.
         """
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ValueError(
@@ -862,11 +875,16 @@ class RockyClient:
         else:
             killed_by_watchdog = watchdog_killed.is_set() and proc.returncode == -signal.SIGKILL
 
+        # Parsed once, and never on a timeout or a clean exit: stdout can be large.
+        is_partial = (
+            not killed_by_watchdog and proc.returncode != 0 and _is_complete_json_object(stdout)
+        )
+
         if killed_by_watchdog:
             outcome = "timeout-killed"
         elif proc.returncode == 0:
             outcome = "success"
-        elif allow_partial and stdout.lstrip().startswith("{"):
+        elif allow_partial and is_partial:
             outcome = "partial-success"
         else:
             outcome = "failure"
@@ -890,7 +908,7 @@ class RockyClient:
         if proc.returncode == 0:
             return stdout
 
-        if stdout.lstrip().startswith("{"):
+        if is_partial:
             if allow_partial:
                 return stdout
             raise RockyPartialFailure(

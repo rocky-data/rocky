@@ -173,7 +173,8 @@ pub fn generate_insert_sql(
 ///
 /// A metadata column in the list is spelled as the dialect's SELECT names it
 /// ([`SqlDialect::metadata_column_ref`]). Every other column must be a plain
-/// identifier, quoted so that it resolves as `SELECT *` returns it.
+/// identifier, spelled as the source reports it
+/// ([`SqlDialect::stored_column_identifier`]).
 fn replication_insert(
     model_ir: &ModelIr,
     dialect: &dyn SqlDialect,
@@ -194,7 +195,7 @@ fn replication_insert(
             Some(m) => rendered.push(dialect.metadata_column_ref(m.name())),
             None => {
                 validation::validate_identifier(column)?;
-                rendered.push(dialect.bare_column_identifier(column));
+                rendered.push(dialect.stored_column_identifier(column));
             }
         }
     }
@@ -1287,6 +1288,26 @@ pub fn generate_incremental_transformation_sql(
     dialect: &dyn SqlDialect,
     insert_columns: Option<&[String]>,
 ) -> Result<Vec<String>, SqlGenError> {
+    generate_incremental_transformation_sql_spelled(
+        model_ir,
+        dialect,
+        insert_columns,
+        &incremental_filter::WatermarkSpelling::default(),
+    )
+}
+
+/// [`generate_incremental_transformation_sql`] with the watermark names as the
+/// warehouse stores them.
+///
+/// # Errors
+///
+/// The same refusals as [`generate_incremental_transformation_sql`].
+pub fn generate_incremental_transformation_sql_spelled(
+    model_ir: &ModelIr,
+    dialect: &dyn SqlDialect,
+    insert_columns: Option<&[String]>,
+    watermark: &incremental_filter::WatermarkSpelling,
+) -> Result<Vec<String>, SqlGenError> {
     if model_ir.variant() != ModelIrVariant::Transformation {
         return Err(variant_mismatch(model_ir, "Transformation"));
     }
@@ -1301,10 +1322,11 @@ pub fn generate_incremental_transformation_sql(
         &model_ir.target.schema,
         &model_ir.target.table,
     )?;
-    let body = incremental_filter::incremental_select(
+    let body = incremental_filter::incremental_select_spelled(
         model_ir,
         dialect,
         incremental_filter::FilterMode::SinceTarget { target: &target },
+        watermark,
     )?;
     if !unique_key.is_empty() {
         let resolved = resolve_merge_columns(&ColumnSelection::All, &model_ir.typed_columns);
@@ -1318,7 +1340,7 @@ pub fn generate_incremental_transformation_sql(
             let mut rendered = Vec::with_capacity(columns.len());
             for column in columns {
                 validation::validate_identifier(column)?;
-                rendered.push(dialect.bare_column_identifier(column));
+                rendered.push(dialect.stored_column_identifier(column));
             }
             Ok(vec![dialect.insert_into_columns(&target, &rendered, &body)])
         }

@@ -112,9 +112,6 @@ pub fn run_playground_with_template(target_dir: &str, template_name: &str) -> Re
     // adapter at `playground.duckdb`; we load the seed into that exact file.
     seed_playground_db(dir, template.seed())?;
 
-    let preview_model = template.preview_model();
-    let preview_cmd = format!("rocky preview rows --model {preview_model}");
-
     println!("  Rocky Playground");
     println!();
     println!("  Created sample project at ./{target_dir}/");
@@ -122,14 +119,36 @@ pub fn run_playground_with_template(target_dir: &str, template_name: &str) -> Re
     println!("  Using DuckDB (local, no warehouse needed)");
     println!();
     println!("  Try:");
-    println!("    cd {target_dir}");
-    println!("    rocky compile                           # type-check the models");
-    println!("    rocky test                              # run models on an in-memory DuckDB");
-    println!("    rocky run                               # materialize the model DAG");
-    println!("    {preview_cmd}  # peek at materialized rows");
+    let with_ui = crate::ui::embedded_assets().is_some();
+    for line in next_steps(target_dir, template.preview_model(), with_ui) {
+        println!("    {line}");
+    }
     println!();
 
     Ok(())
+}
+
+/// The commands suggested after the scaffold, in the order to run them.
+///
+/// The browser UI comes last: `rocky serve` keeps the terminal until it is
+/// stopped, and the UI shows the runs and tables that `rocky run` made. It is
+/// left out when this binary embeds no UI (`with_ui` is false, a plain source
+/// build), because `rocky serve --ui` refuses to start there.
+fn next_steps(target_dir: &str, preview_model: &str, with_ui: bool) -> Vec<String> {
+    let mut steps = vec![
+        format!("cd {target_dir}"),
+        "rocky compile                           # type-check the models".to_string(),
+        "rocky test                              # run models on an in-memory DuckDB".to_string(),
+        "rocky run                               # materialize the model DAG".to_string(),
+        format!("rocky preview rows --model {preview_model}  # peek at materialized rows"),
+    ];
+    if with_ui {
+        steps.push(
+            "rocky serve --ui --open                 # open the project in your browser"
+                .to_string(),
+        );
+    }
+    steps
 }
 
 /// Load the template's seed into the persistent `playground.duckdb` file so
@@ -266,6 +285,21 @@ mod tests {
     fn unknown_template_lists_the_remaining_templates() {
         let msg = Template::from_str("nope").unwrap_err().to_string();
         assert_eq!(msg, "unknown template 'nope'. Available: quickstart");
+    }
+
+    /// #3293: the browser UI is suggested after `rocky run`, and only by a
+    /// binary that can serve it.
+    #[test]
+    fn next_steps_end_with_the_browser_ui_when_it_is_embedded() {
+        let with_ui = next_steps("demo", "customer_orders", true);
+        let position = |cmd: &str| with_ui.iter().position(|line| line.starts_with(cmd));
+        let run = position("rocky run ").expect("rocky run is suggested");
+        let serve = position("rocky serve --ui --open ").expect("the UI is suggested");
+        assert!(run < serve, "{with_ui:?}");
+        assert_eq!(serve, with_ui.len() - 1, "serve blocks, so it is last");
+
+        let without_ui = next_steps("demo", "customer_orders", false);
+        assert_eq!(without_ui, with_ui[..serve]);
     }
 
     #[test]

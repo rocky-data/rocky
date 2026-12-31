@@ -7,19 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0] — 2026-12-30
+
+For engine 1.99.0.
+
 ### Upgrade notes
 
+- **Use 0.37.0 with engine 1.99.0.**
 - **Release and install this version before the engine that writes named callers.** That engine's audit output can hold `principal_id_source: "serve_token"`. Rocky SDK 0.36.0 rejects the value.
+- **Numbered generated enums moved again.** For example, `audit_for_schema` no longer has `PrincipalIdSource5`. Do not import numbered helpers.
 
 ### Added
 
 - `AiContractOutput` has the new fields `checks_toml`, `saved_checks_path` and `check_notes`: the data checks that `rocky ai-contract` drafts with the contract (#3215). The new field `contract_notes` holds notes about the contract. An older engine leaves them out.
-- The generated audit models gain `principal_token_id`, and `principal_id_source` accepts `serve_token`. A run in the generated history model gains `actor`.
+- The generated audit models gain `principal_token_id`, and `principal_id_source` accepts `serve_token`. A run in the generated history model gains `actor` and `model_decisions`, the skip, build and reuse decisions that the run recorded (#2759).
 - `ReviewStatusOutput` and a product's approval gain `approved_by` (`id`, `source`, `verified`): the person the approval record names. `ProductApproveOutput` gains it too, and the generated `/meta` model gains `can_approve`.
+- Each execution in `ModelHistoryResult`, which `RockyClient.history(model=...)` returns, gains `run_id`, `finished_at`, `target`, `stored_bytes` and `stored_bytes_basis` (#3289). They are `None` when the engine did not record them, or is too old to send them.
 
 ### Changed
 
 - The generated `JobStatus` and `JobListOutput` models lose `principal` and gain `from_scheduler`, `True` for a job the server's scheduler started (#3119). Use `actor` for the person who submitted a job.
+- With engine 1.99.0, `RockyClient.plan()` returns empty `classification_actions`, `mask_actions` and `retention_actions`. `rocky plan` lists those rows only where `rocky run` reconciles governance, which needs `--all` or `--models`. The method passes neither, so an empty list does not mean "not configured" (#3074).
+
+### Fixed
+
+- **A failed command that leaves cut-off JSON now raises `RockyCommandError`** (#3349), with the exit code and the last stderr lines. A non-zero exit counts as a partial result only when stdout is one complete JSON object. For the cut-off case, `run`, `run_model`, `resume_run`, `apply`, `compile`, `test`, `ci`, `doctor`, `freshness` and `product_verify` raised `RockyOutputParseError` before. Code that catches only that class for this case must also catch `RockyCommandError`. Other methods raised `RockyPartialFailure`, a subclass of `RockyCommandError`.
 
 ## [0.36.0] — 2026-12-11
 

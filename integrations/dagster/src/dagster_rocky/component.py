@@ -183,6 +183,25 @@ def _engine_schema_mismatch_failure(command: str, exc: ValidationError) -> dg.Fa
     )
 
 
+def _is_schema_mismatch(exc: BaseException) -> bool:
+    """Return whether ``exc`` was caused by CLI output of the wrong shape.
+
+    Walks the whole ``__cause__`` chain: the resource raises ``dg.Failure``
+    from the SDK's ``RockyOutputParseError``, which is itself raised from the
+    Pydantic ``ValidationError``.
+
+    Pydantic also raises ``ValidationError`` for text that is not JSON, or is
+    cut off, with the error type ``json_invalid``. That is not a mismatch, and
+    the SDK's ``kind`` does not separate the two.
+    """
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, ValidationError):
+            return all(error["type"] != "json_invalid" for error in cause.errors())
+        cause = cause.__cause__
+    return False
+
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
     from collections.abc import Set as AbstractSet
@@ -762,7 +781,9 @@ class RockyComponent(StateBackedComponent, dg.Model, dg.Resolvable):
     #: — they are augmentation slots (compiler diagnostics surfaced as
     #: checks, optimize recommendations as metadata) rather than the
     #: asset graph itself. A missing compile slot does not mean the
-    #: graph is broken; a missing discover slot does.
+    #: graph is broken; a missing discover slot does. The exception is
+    #: output that does not match the schema: that fails the state write
+    #: with or without ``strict_build``.
     #:
     #: Default ``False`` preserves the existing behaviour for adopters
     #: who rely on "best-effort load with empty graph" as their failure
@@ -872,6 +893,8 @@ class RockyComponent(StateBackedComponent, dg.Model, dg.Resolvable):
         diagnostics as asset checks and merge optimize recommendations into
         ``AssetSpec.metadata``. Compile and optimize are best-effort: if either
         fails, discovery state is still written and the slot is left empty.
+        The exception is output that does not match the schema, which raises
+        ``dg.Failure`` and writes no state.
 
         Per-slot exception handling catches :class:`Exception` (not just
         :class:`dg.Failure`). The resource methods raise ``dg.Failure`` for
@@ -1014,7 +1037,7 @@ class RockyComponent(StateBackedComponent, dg.Model, dg.Resolvable):
         except ValidationError as exc:
             raise _engine_schema_mismatch_failure("compile", exc) from exc
         except dg.Failure as exc:
-            if isinstance(exc.__cause__, ValidationError):
+            if _is_schema_mismatch(exc):
                 raise
             _log.warning(
                 "rocky compile failed during state write — slot omitted",
@@ -1050,7 +1073,7 @@ class RockyComponent(StateBackedComponent, dg.Model, dg.Resolvable):
         except ValidationError as exc:
             raise _engine_schema_mismatch_failure("optimize", exc) from exc
         except dg.Failure as exc:
-            if isinstance(exc.__cause__, ValidationError):
+            if _is_schema_mismatch(exc):
                 raise
             _log.warning(
                 "rocky optimize failed during state write — slot omitted",

@@ -2,7 +2,7 @@
   "name": "rocky",
   "displayName": "Rocky",
   "description": "Language support for Rocky SQL transformation engine",
-  "version": "1.54.0",
+  "version": "1.55.0",
   "publisher": "rocky-data",
   "license": "Apache-2.0",
   "repository": {
@@ -1009,7 +1009,7 @@
     "@xyflow/react": "^13.1.0",
     "esbuild": "^0.28.2",
     "eslint": "^10.17.0",
-    "glob": "^15.0.8",
+    "glob": "^15.0.12",
     "jsdom": "^31.3.0",
     "json-schema-to-typescript": "^16.0.0",
     "mocha": "^12.0.3",
@@ -1017,7 +1017,7 @@
     "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.76.0",
+    "typescript-eslint": "^8.77.0",
     "vitest": "^5.1.2"
   },
   "overrides_comment": "Force-patch transitive deps that haven't been bumped upstream yet — fixes Dependabot alerts #17 (jsdiff DoS), #18 (serialize-javascript RCE), #19 (serialize-javascript CPU exhaustion), and the GHSA-q3j6-qgpj-74h6 / GHSA-v39h-62p7-jpjc fast-uri path-traversal/host-confusion advisories (transitive via ajv → @vscode/test-electron). Drop these once upstreams ship the bumps.",

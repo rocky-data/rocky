@@ -19475,7 +19475,24 @@ async fn execute_one_plain_model(
         timestamp_column, ..
     } = &declared_ir.materialization
     {
-        match super::run_incremental::query_max(warehouse, &target_ref, timestamp_column).await {
+        let max_column = super::run_incremental::watermark_identifier(
+            warehouse,
+            &rocky_ir::TableRef {
+                catalog: model_ir.target.catalog.clone(),
+                schema: model_ir.target.schema.clone(),
+                table: model_ir.target.table.clone(),
+            },
+            timestamp_column,
+        )
+        .await;
+        match super::run_incremental::query_max(
+            warehouse,
+            &target_ref,
+            timestamp_column,
+            &max_column,
+        )
+        .await
+        {
             Ok(after) => {
                 watermark = after.as_deref().and_then(parse_timestamp_cell);
                 let after = after.as_deref().unwrap_or("NULL (empty target)");
@@ -19484,6 +19501,7 @@ async fn execute_one_plain_model(
                         model_name,
                         &model_ir,
                         warehouse.dialect(),
+                        &run.watermark,
                         run.prior_watermark.as_deref(),
                         after,
                     ),
@@ -19614,6 +19632,7 @@ fn incremental_load_note(
     model_name: &str,
     model_ir: &rocky_ir::ModelIr,
     dialect: &dyn rocky_core::traits::SqlDialect,
+    spelling: &rocky_core::incremental_filter::WatermarkSpelling,
     prior_watermark: Option<&str>,
     after: &str,
 ) -> String {
@@ -19624,7 +19643,7 @@ fn incremental_load_note(
         } => timestamp_column.as_str(),
         _ => "",
     };
-    match rocky_core::incremental_filter::predicate_summary(model_ir, dialect) {
+    match rocky_core::incremental_filter::predicate_summary(model_ir, dialect, spelling) {
         Ok(p) => format!(
             "Incremental load of model '{model_name}': rows with {} > {} over the target, \
              where MAX({timestamp_column}) was {before} before this run; \
@@ -21778,6 +21797,43 @@ async fn process_table_with_replacement_recovery(
     Ok(TableOutcome::Materialized(result))
 }
 
+/// Whether the copy target is proven to exist, so an unchanged source may
+/// prune the table (#3345). The batch prefetch answers when it holds columns.
+/// It holds none both for a missing table and for a failed read, so the target
+/// is then described once. A failed or empty describe is no proof: the caller
+/// takes the normal copy path, which probes again and applies its own rules.
+async fn target_known_to_exist(
+    warehouse: &dyn WarehouseAdapter,
+    task: &TableTask,
+    target: &TableRef,
+) -> bool {
+    if task
+        .prefetched_target_cols
+        .as_ref()
+        .is_some_and(|cols| !cols.is_empty())
+    {
+        return true;
+    }
+    match warehouse.describe_table(target).await {
+        Ok(cols) if !cols.is_empty() => true,
+        Ok(_) => {
+            info!(
+                table = target.full_name(),
+                "source unchanged, but the target is missing; not pruning this table"
+            );
+            false
+        }
+        Err(e) => {
+            info!(
+                table = target.full_name(),
+                error = %e,
+                "source unchanged, but the target could not be described; not pruning this table"
+            );
+            false
+        }
+    }
+}
+
 /// Processes a single table: drift detection + replication.
 ///
 /// Uses `WarehouseAdapter` for all SQL execution and schema introspection,
@@ -21912,6 +21968,8 @@ async fn process_table(
     // for the selected-but-unmaterialized key. A metadata-fetch error is
     // treated as `None` (copy) so a transient failure never causes a false
     // skip. `live_marker` is threaded to the success path and recorded there.
+    // The marker says nothing about the target, so a prune also needs proof that
+    // the target exists: a dropped one is copied again (#3345).
     let live_marker = if prune_enabled {
         match warehouse.source_change_marker(&source_table).await {
             Ok(marker) => marker,
@@ -21940,6 +21998,7 @@ async fn process_table(
         };
         if (!uses_watermark || prior_watermark.is_some())
             && recorded.as_deref() == Some(live.as_str())
+            && target_known_to_exist(warehouse, task, &target_table).await
         {
             return Ok(TableOutcome::Pruned(PrunedTable {
                 asset_key,
@@ -22318,7 +22377,12 @@ async fn process_table(
                 // only by its stored spelling (#3201). A copy for the SQL: the
                 // recorded recipe must not change with the target's columns.
                 if super::run_incremental::needs_stored_spelling(&model_ir, dialect) {
-                    let stored: Vec<String> = target_cols.iter().map(|c| c.name.clone()).collect();
+                    // With the columns the drift step added (#3276).
+                    let stored: Vec<String> = target_cols
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .chain(drift_added_columns.iter().cloned())
+                        .collect();
                     let sql_ir = super::run_incremental::spell_replication_merge(
                         &model_ir,
                         &stored,
@@ -24003,15 +24067,18 @@ mod tests {
             None,
         );
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
+        let spelling = rocky_core::incremental_filter::WatermarkSpelling::default();
         let note = super::incremental_load_note(
             "fct",
             &model_ir,
             &dialect,
+            &spelling,
             Some("2026-01-05 00:00:00"),
             "2026-01-06 00:00:00",
         );
         let summary =
-            rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect).unwrap();
+            rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect, &spelling)
+                .unwrap();
         assert!(
             note.contains(&format!("rows with o.\"loaded_at\" > {}", summary.bound)),
             "{note}"
@@ -33615,6 +33682,7 @@ timestamp_column = "ts"
     struct MixedCaseWarehouse {
         dialect: rocky_postgres::dialect::PostgresDialect,
         statements: std::sync::Mutex<Vec<String>>,
+        queries: std::sync::Mutex<Vec<String>>,
         outputs: &'static [&'static str],
         stored: &'static [&'static str],
     }
@@ -33625,6 +33693,7 @@ timestamp_column = "ts"
             Self {
                 dialect: rocky_postgres::dialect::PostgresDialect::new(),
                 statements: std::sync::Mutex::default(),
+                queries: std::sync::Mutex::default(),
                 outputs,
                 stored,
             }
@@ -33665,8 +33734,9 @@ timestamp_column = "ts"
 
         async fn execute_query(
             &self,
-            _sql: &str,
+            sql: &str,
         ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.queries.lock().unwrap().push(sql.to_string());
             Ok(rocky_core::traits::QueryResult {
                 columns: self.outputs.iter().map(ToString::to_string).collect(),
                 rows: vec![],
@@ -33822,6 +33892,73 @@ timestamp_column = "ts"
         assert!(merge.contains("t.\"Id\" = s.\"Id\""), "{merge}");
         assert!(merge.contains("\"Name\" = s.\"Name\""), "{merge}");
         assert_eq!(first_recipe, second_recipe);
+    }
+
+    /// #3276: the MERGE after drift names the added column as it was added.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_replication_table_names_a_drift_added_column() {
+        let warehouse = MixedCaseWarehouse::new(&["Id", "NewCol", "ts"], &["Id", "ts"]);
+        replicate_by_merge(&warehouse).await.unwrap();
+        let merge = warehouse.the_merge();
+        assert!(merge.contains("\"NewCol\" = s.\"NewCol\""), "{merge}");
+    }
+
+    /// #3276: `MAX(...)` names the stored column after the load too.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_watermark_read_after_the_load_names_the_stored_column() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inc.toml"),
+            "name = \"inc\"\n\n[strategy]\ntype = \"incremental\"\n\
+             timestamp_column = \"Ts\"\n\n\
+             [target]\ncatalog = \"\"\nschema = \"tgt\"\ntable = \"inc\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("inc.sql"), "SELECT * FROM src.events").unwrap();
+        let model = rocky_core::models::load_model_pair(
+            &dir.path().join("inc.sql"),
+            &dir.path().join("inc.toml"),
+            None,
+        )
+        .unwrap();
+        let typed_models = indexmap::IndexMap::new();
+        let model_timings = std::collections::HashMap::new();
+        let surrogate_keys = std::collections::HashMap::new();
+        let warehouse = MixedCaseWarehouse::new(&["id", "Ts"], &["id", "Ts"]);
+        let output = super::execute_one_plain_model(
+            &model,
+            &warehouse,
+            &warehouse.dialect,
+            "inc",
+            std::time::Instant::now(),
+            super::ExecutionContext {
+                record_upstream_reads: false,
+                product_volumes: None,
+                reviewed_first_run_fills: None,
+                typed_models: &typed_models,
+                model_timings: &model_timings,
+                surrogate_keys: &surrogate_keys,
+                full_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+        // The run note names the columns the SQL compared.
+        assert!(
+            output
+                .notes
+                .iter()
+                .any(|n| n.contains("rows with \"Ts\" > MAX(\"Ts\")")),
+            "{:?}",
+            output.notes
+        );
+        let queries = warehouse.queries.lock().unwrap();
+        let reads: Vec<&String> = queries.iter().filter(|q| q.contains("MAX(")).collect();
+        // One read before the load and one after it.
+        assert_eq!(reads.len(), 2, "{queries:?}");
+        assert!(reads.iter().all(|q| q.contains("MAX(\"Ts\")")), "{reads:?}");
     }
 
     /// #3201: replication refuses two source columns for one stored column.
@@ -64012,6 +64149,160 @@ timestamp_column = "ts"
         );
         let runs = watermark_confirmation_runs("pruned", &[current], &[], &queue);
         assert_eq!(runs, vec!["pruned"]);
+    }
+
+    /// DuckDB with a source marker that never changes. It counts the describes
+    /// of the target and can fail them with a retryable error.
+    #[cfg(feature = "duckdb")]
+    struct PruneProbeDuckDb {
+        inner: rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        fail_target_describe: bool,
+        target_describes: std::sync::atomic::AtomicU32,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for PruneProbeDuckDb {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.inner.dialect()
+        }
+        fn classify_failure(
+            &self,
+            _: &rocky_core::traits::AdapterError,
+        ) -> rocky_core::failure_class::FailureClass {
+            if self.fail_target_describe {
+                rocky_core::failure_class::FailureClass::Transient(
+                    rocky_core::failure_class::TransientKind::Timeout,
+                )
+            } else {
+                rocky_core::failure_class::FailureClass::Unknown
+            }
+        }
+        async fn execute_statement(&self, sql: &str) -> AdapterResult<()> {
+            self.inner.execute_statement(sql).await
+        }
+        async fn execute_query(&self, sql: &str) -> AdapterResult<rocky_core::traits::QueryResult> {
+            self.inner.execute_query(sql).await
+        }
+        async fn describe_table(&self, table: &TableRef) -> AdapterResult<Vec<ColumnInfo>> {
+            if table.schema == "tgt" {
+                self.target_describes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail_target_describe {
+                    return Err(rocky_core::traits::AdapterError::msg("describe timed out"));
+                }
+            }
+            self.inner.describe_table(table).await
+        }
+        async fn source_change_marker(&self, _: &TableRef) -> AdapterResult<Option<String>> {
+            Ok(Some("unchanged".into()))
+        }
+    }
+
+    /// One prune candidate: the recorded marker equals the live one and the
+    /// incremental table has a recorded watermark.
+    #[cfg(feature = "duckdb")]
+    async fn prune_probe_fixture(
+        fail_target_describe: bool,
+    ) -> (
+        tempfile::TempDir,
+        PruneProbeDuckDb,
+        Arc<StateStore>,
+        ReplicationPipelineConfig,
+        TableTask,
+    ) {
+        let (dir, inner, state, pipeline, task, _scope, descriptor) =
+            checkpoint_recovery_boundary_fixture().await;
+        state
+            .set_source_marker(&descriptor.target.state_key(), "unchanged")
+            .unwrap();
+        let warehouse = PruneProbeDuckDb {
+            inner,
+            fail_target_describe,
+            target_describes: std::sync::atomic::AtomicU32::new(0),
+        };
+        (dir, warehouse, state, pipeline, task)
+    }
+
+    /// #3345: prefetched target columns prove the target, at no extra
+    /// statement.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn prune_with_prefetched_target_columns_adds_no_describe() {
+        let (_dir, warehouse, state, pipeline, mut task) = prune_probe_fixture(false).await;
+        task.prefetched_target_cols = Some(vec![ColumnInfo {
+            name: "id".into(),
+            data_type: "INTEGER".into(),
+            nullable: true,
+        }]);
+        let outcome = process_table(&warehouse, &state, &pipeline, &task, true)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TableOutcome::Pruned(_)));
+        assert_eq!(warehouse.target_describes.into_inner(), 0);
+    }
+
+    /// #3345: with no prefetch, one describe proves the target.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn prune_without_prefetch_describes_the_target_once() {
+        let (_dir, warehouse, state, pipeline, task) = prune_probe_fixture(false).await;
+        let outcome = process_table(&warehouse, &state, &pipeline, &task, true)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TableOutcome::Pruned(_)));
+        assert_eq!(warehouse.target_describes.into_inner(), 1);
+    }
+
+    /// #3345: a dropped target is copied in the same run, although the source
+    /// marker matches. The next run prunes it again.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn unchanged_source_with_a_missing_target_is_copied_not_pruned() {
+        for strategy in ["incremental", "full_refresh"] {
+            let (_dir, warehouse, state, mut pipeline, task) = prune_probe_fixture(false).await;
+            pipeline.strategy = strategy.into();
+            warehouse
+                .execute_statement("DROP TABLE tgt.events")
+                .await
+                .unwrap();
+            let TableOutcome::Materialized(result) =
+                process_table(&warehouse, &state, &pipeline, &task, true)
+                    .await
+                    .unwrap()
+            else {
+                panic!("{strategy}: a missing target must be copied");
+            };
+            assert_eq!(
+                result.materialization.metadata.strategy, "full_refresh",
+                "{strategy}"
+            );
+            let rows = warehouse
+                .execute_query("SELECT COUNT(*) FROM tgt.events")
+                .await
+                .unwrap();
+            assert_ne!(rows.rows[0][0], "0", "{strategy}: the copy must hold rows");
+            let next = process_table(&warehouse, &state, &pipeline, &task, true)
+                .await
+                .unwrap();
+            assert!(matches!(next, TableOutcome::Pruned(_)), "{strategy}");
+        }
+    }
+
+    /// #3345: a failed probe proves nothing, so the table is not pruned and
+    /// the normal path reports the probe failure.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn unchanged_source_with_a_failed_target_probe_is_not_pruned() {
+        let (_dir, warehouse, state, pipeline, task) = prune_probe_fixture(true).await;
+        let Err(error) = process_table(&warehouse, &state, &pipeline, &task, true).await else {
+            panic!("a retryable probe failure must fail the table");
+        };
+        assert!(
+            format!("{error:#}")
+                .contains("target existence probe for '.tgt.events' failed with a retryable"),
+            "{error:#}"
+        );
     }
 
     #[cfg(feature = "duckdb")]

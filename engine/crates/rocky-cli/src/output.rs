@@ -4128,12 +4128,36 @@ pub struct RunModelRecord {
 /// `rocky_core::state::ModelExecution`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelExecutionRecord {
+    /// The run that recorded this execution. Always set by this version;
+    /// optional so a client can still read the output of an older binary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub started_at: DateTime<Utc>,
+    /// When the execution finished. Always set by this version; optional for
+    /// the same reason as `run_id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows_affected: Option<u64>,
     pub status: String,
     pub sql_hash: String,
+    /// The table this execution wrote, as `catalog.schema.table` (no catalog
+    /// where the warehouse has none). Absent when it was not recorded: a
+    /// failed execution, a replicated table, a snapshot pipeline, or a run
+    /// recorded by an older version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The bytes the table stored right after this execution wrote it. Read
+    /// `stored_bytes_basis` to tell an exact figure from an estimate. Absent
+    /// when unknown, never `0` in its place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_bytes: Option<u64>,
+    /// How `stored_bytes` was measured: `data_files` (exact) or
+    /// `allocated_blocks` (an estimate that overstates a small table).
+    /// Present exactly when `stored_bytes` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_bytes_basis: Option<rocky_core::state::StoredBytesBasis>,
     /// The recipe-identity triple recorded for this execution, when
     /// present. See [`RecipeIdentityView`].
     #[serde(skip_serializing_if = "Option::is_none")]

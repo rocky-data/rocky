@@ -166,6 +166,19 @@ describe("plan command shows breaking changes", () => {
     expect(text).toContain("-- No statements.");
   });
 
+  it("says what the check covers with no statements and no findings", async () => {
+    run.mockResolvedValue({
+      statements: [],
+      breaking_verdict: { ...verdict, findings: [] },
+    });
+    await plan();
+    expect(showSql).not.toHaveBeenCalled();
+    expect(showInfo.mock.calls[0][0]).toBe(
+      "Rocky plan: no statements. Breaking changes: none found, compared with main. " +
+        "This check covers the output schema of every model, not changes in row values.",
+    );
+  });
+
   it("puts the verdict in the message when there is nothing to open", async () => {
     run.mockResolvedValue({ statements: [] });
     await plan();
