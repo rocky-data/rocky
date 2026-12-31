@@ -20,7 +20,8 @@ use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerE
 
 use crate::with_names::NameRules;
 
-/// How one warehouse reads comments, string literals and `WITH` names.
+/// How one warehouse reads comments, string literals, `WITH` names and dot
+/// calls.
 ///
 /// The default, [`ParseDialect::UNTARGETED`], is for SQL whose warehouse is
 /// not known. The per-warehouse rules live with the warehouse list, in
@@ -28,7 +29,7 @@ use crate::with_names::NameRules;
 ///
 /// Always parse through [`ParseDialect::parse`]. It keeps the text of an
 /// escaped literal, which `sqlparser`'s own entry point does not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ParseDialect {
     /// `/* a /* b */ c */` is one comment. Off: it ends at the first `*/`.
     pub nested_comments: bool,
@@ -42,6 +43,10 @@ pub struct ParseDialect {
     /// When a `FROM` name reads a `WITH` name that differs in case or quotes
     /// (#2696). It does not change how the SQL parses.
     pub with_names: NameRules,
+    /// `email.upper()` can mean `upper(email)`, as in DuckDB (#3372). On when
+    /// any warehouse the SQL runs on has that form, or when the warehouse is
+    /// not known. It does not change how the SQL parses.
+    pub dot_calls: bool,
 }
 
 /// What `\u` and `\U` mean inside `E'…'`.
@@ -66,15 +71,23 @@ pub fn is_as_written_literal(placeholder: &str) -> bool {
     placeholder.starts_with("E'") || placeholder.starts_with("e'")
 }
 
+impl Default for ParseDialect {
+    fn default() -> Self {
+        Self::UNTARGETED
+    }
+}
+
 impl ParseDialect {
-    /// No rule on: comments end at the first `*/` and `\` is an ordinary
-    /// character.
+    /// No lexer rule on: comments end at the first `*/` and `\` is an ordinary
+    /// character. [`Self::dot_calls`] is on: the warehouse may be DuckDB, and
+    /// a column read must not go missing.
     pub const UNTARGETED: Self = Self {
         nested_comments: false,
         backslash_escapes: false,
         escape_string_constants: false,
         unicode_escapes: UnicodeEscapes::Decode,
         with_names: NameRules::IGNORE_CASE,
+        dot_calls: true,
     };
 
     /// True when every warehouse reads `sql` the same way: the comments and
@@ -99,6 +112,7 @@ impl ParseDialect {
                     UnicodeEscapes::Decode
                 },
                 with_names: NameRules::IGNORE_CASE,
+                dot_calls: true,
             })
             .collect();
         Self::read_alike_under(sql, Self::UNTARGETED, &all)

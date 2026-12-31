@@ -14,6 +14,7 @@ use sqlparser::ast::{
 };
 
 use crate::dialect::ParseDialect;
+use crate::dot_calls::expand_dot_calls;
 use crate::with_names::{NameRule, NameRules, WithNames, WithRead, same_name as same_ident};
 
 /// How a column value is transformed from source to target.
@@ -1073,9 +1074,12 @@ pub fn extract_lineage(sql: &str) -> Result<LineageResult, String> {
 
 /// [`extract_lineage`], reading comments and strings as `dialect` does.
 pub fn extract_lineage_with(sql: &str, dialect: ParseDialect) -> Result<LineageResult, String> {
-    let statements = dialect.parse(sql).map_err(|e| e.to_string())?;
+    let mut statements = dialect.parse(sql).map_err(|e| e.to_string())?;
 
-    let stmt = statements.first().ok_or_else(|| "empty SQL".to_string())?;
+    let stmt = statements
+        .first_mut()
+        .ok_or_else(|| "empty SQL".to_string())?;
+    let dot_calls = expand_dot_calls(stmt, dialect);
 
     match stmt {
         Statement::Query(query) => {
@@ -1092,7 +1096,11 @@ pub fn extract_lineage_with(sql: &str, dialect: ParseDialect) -> Result<LineageR
                     .row_selection
                     .iter()
                     .any(|r| r.source_table.is_none())
-                || result.reads_listed_name;
+                || result.reads_listed_name
+                // `email.my_macro(id)` may read the column `email`, and
+                // `c.to_json()` the whole row of `c` (#3372).
+                || !dot_calls.unsure.is_empty()
+                || dot_calls.reads_relation;
             if unattributed {
                 gaps.insert(LineageGap::UnattributedColumn);
             }
@@ -3419,14 +3427,20 @@ pub fn all_column_references(
     sql: &str,
     dialect: ParseDialect,
 ) -> Result<Vec<ColumnReference>, String> {
-    let statements = dialect.parse(sql).map_err(|e| e.to_string())?;
+    let mut statements = dialect.parse(sql).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    for stmt in &statements {
+    for stmt in &mut statements {
+        // `q` in `q.f(x)` may be a column (#3372): a possible mention counts.
+        let dot_calls = expand_dot_calls(stmt, dialect);
+        out.extend(dot_calls.unsure.into_iter().map(|column| ColumnReference {
+            qualifier: None,
+            column,
+        }));
         let mut collector = ColumnRefCollector {
             include_nested: true,
             ..Default::default()
         };
-        let _ = stmt.visit(&mut collector);
+        let _ = Visit::visit(stmt, &mut collector);
         out.extend(
             collector
                 .refs
@@ -4327,6 +4341,99 @@ mod tests {
         let round_trip: LineageResult =
             serde_json::from_str(&serde_json::to_string(&fresh).unwrap()).unwrap();
         assert_eq!(round_trip.lineage_gaps, Some(Vec::new()));
+    }
+
+    /// #3372: DuckDB's `email.upper()` has the lineage of `upper(email)`, in
+    /// the select list and in `WHERE`.
+    #[test]
+    fn a_dot_call_has_the_lineage_of_the_plain_call() {
+        for (dotted, plain) in [
+            (
+                "SELECT id, email.upper() AS e FROM customers",
+                "SELECT id, upper(email) AS e FROM customers",
+            ),
+            (
+                "SELECT c.email.upper() AS e FROM customers c JOIN o ON c.id = o.id",
+                "SELECT upper(c.email) AS e FROM customers c JOIN o ON c.id = o.id",
+            ),
+            (
+                "SELECT id FROM customers WHERE email.length() > 3",
+                "SELECT id FROM customers WHERE length(email) > 3",
+            ),
+            (
+                "SELECT c.id FROM customers c WHERE c.email.my_macro()",
+                "SELECT c.id FROM customers c WHERE my_macro(c.email)",
+            ),
+            (
+                "WITH c AS (SELECT email.upper() AS e FROM customers) SELECT e FROM c",
+                "WITH c AS (SELECT upper(email) AS e FROM customers) SELECT e FROM c",
+            ),
+            (
+                "SELECT n.max(2) AS m FROM customers",
+                "SELECT max(n, 2) AS m FROM customers",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:?}", extract_lineage(dotted).unwrap()),
+                format!("{:?}", extract_lineage(plain).unwrap()),
+                "{dotted}"
+            );
+        }
+        let result = extract_lineage("SELECT email.upper() AS e FROM customers").unwrap();
+        assert_eq!(result.columns[0].source_column, "email");
+        assert_eq!(result.columns[0].source_table.as_deref(), Some("customers"));
+        let result = extract_lineage("SELECT id FROM customers WHERE email.length() > 3").unwrap();
+        assert_eq!(result.row_selection[0].source_column, "email");
+        assert_eq!(result.row_selection[0].kind, RowSelectionKind::Filter);
+    }
+
+    /// #3372: a call that may be a dot call or a function in a schema keeps
+    /// the edges of its arguments, invents none, and is a gap.
+    #[test]
+    fn a_call_that_may_be_a_dot_call_is_a_gap() {
+        for sql in [
+            "SELECT my_schema.my_function(email) AS e FROM customers",
+            "SELECT my_schema.left(email, 3) AS e FROM customers",
+            "SELECT db.my_schema.left(email, 3) AS e FROM customers",
+            "SELECT email.my_macro(id) AS e FROM customers",
+            "SELECT id FROM customers WHERE my_schema.my_function(email)",
+            "SELECT id FROM customers WHERE email.my_macro(3)",
+            "SELECT s.main.upper() AS e FROM customers",
+            "SELECT c.to_json() AS j FROM customers c",
+        ] {
+            let read = |dot_calls| {
+                let dialect = ParseDialect {
+                    dot_calls,
+                    ..ParseDialect::UNTARGETED
+                };
+                extract_lineage_with(sql, dialect).unwrap()
+            };
+            let (on, off) = (read(true), read(false));
+            assert_eq!(on.columns, off.columns, "{sql}");
+            assert_eq!(on.row_selection, off.row_selection, "{sql}");
+            assert_eq!(off.lineage_gaps, Some(vec![]), "{sql}");
+            assert_eq!(
+                on.lineage_gaps,
+                Some(vec![LineageGap::UnattributedColumn]),
+                "{sql}"
+            );
+        }
+        // DuckDB finds the built-in function in `main`.
+        assert_eq!(gaps("SELECT main.upper(email) AS e FROM customers"), vec![]);
+    }
+
+    /// #3372: the impact check sees a column named only by a dot call.
+    #[test]
+    fn all_column_references_lists_dot_call_receivers() {
+        let columns = |sql: &str| -> Vec<String> {
+            all_column_references(sql, ParseDialect::UNTARGETED)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.column)
+                .collect()
+        };
+        assert_eq!(columns("SELECT email.upper() FROM t"), ["email"]);
+        assert_eq!(columns("SELECT email.my_macro() FROM t"), ["email"]);
     }
 
     #[test]

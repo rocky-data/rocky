@@ -33,7 +33,7 @@ rayon = "1"
 
 [dev-dependencies]
 tempfile = "3"
-# The live check that `data/duckdb_functions.txt` covers the bundled DuckDB.
+# The live check that `rocky-sql/src/data/duckdb_functions.txt` covers the bundled DuckDB.
 duckdb = { workspace = true }
 
 [lints]

@@ -53454,6 +53454,46 @@ auto_create_schemas = true
         );
     }
 
+    /// #3372: the column-level skip compares this baseline, so a column read
+    /// only by DuckDB's `name.upper()` must be in it. A name that may be a
+    /// schema leaves the upstream without a baseline, so the model builds.
+    #[test]
+    fn consumer_baseline_holds_a_column_read_by_a_dot_call() {
+        let t_u = target_cfg("cat", "sch", "u");
+        let target_by_model = build_reuse_target_by_model([("u", &t_u)]);
+        let mut built = std::collections::HashMap::new();
+        built.insert(
+            "cat.sch.u".to_string(),
+            vec![ch("id", "h_id"), ch("name", "h_name")],
+        );
+        let baseline = |sql: &str, dot_calls: bool| {
+            let sigs = compute_consumer_baseline(
+                sql,
+                &target_by_model,
+                &built,
+                rocky_sql::dialect::ParseDialect {
+                    dot_calls,
+                    ..rocky_sql::dialect::ParseDialect::UNTARGETED
+                },
+            )
+            .expect("a complete consumed set");
+            sigs[0].consumed_column_hashes.clone()
+        };
+        let both = Some(vec![ch("id", "h_id"), ch("name", "h_name")]);
+        for sql in [
+            "SELECT id, name.upper() AS n FROM u",
+            "SELECT x.id, x.name.upper() AS n FROM u x",
+            "SELECT id FROM u WHERE name.length() > 3",
+            "SELECT x.id FROM u x WHERE x.name.length() > 3",
+        ] {
+            assert_eq!(baseline(sql, true), both, "{sql}");
+        }
+        let call = "SELECT id, my_schema.my_function(name) AS n FROM u";
+        assert_eq!(baseline(call, true), None);
+        // A warehouse without dot calls, as Databricks, keeps the baseline.
+        assert_eq!(baseline(call, false), both);
+    }
+
     #[test]
     fn consumer_baseline_fails_closed_on_incomplete_consumed_set() {
         // A `SELECT *` can't enumerate consumed columns ⇒ the guard force-builds
