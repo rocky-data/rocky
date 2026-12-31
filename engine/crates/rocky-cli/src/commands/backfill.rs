@@ -706,7 +706,8 @@ struct ClosureOrder {
 ///
 /// Declared dependencies and firm reads are placed first. Each
 /// `catalog.table` edge, then each [`ReaderEdges::possible`] edge, is added in
-/// sorted order, unless it would close a cycle. The reader stays in the closure either way.
+/// sorted order, unless it would close a cycle. Two `possible` edges between
+/// the same models are both left out. The reader stays in the closure either way.
 fn order_closure(
     closure: &BTreeSet<String>,
     dep_by_model: &HashMap<&str, &[String]>,
@@ -741,8 +742,11 @@ fn order_closure(
         }
     }
     let mut skipped = Vec::new();
-    for (_, reader, producer) in guesses {
-        if reaches(&depends_on, producer, reader) {
+    for &(tier, reader, producer) in &guesses {
+        // Two unbound reads of each other's table order neither model, as in
+        // a run: the model names must not choose.
+        let mutual = tier == 1 && guesses.contains(&(tier, producer, reader));
+        if mutual || reaches(&depends_on, producer, reader) {
             skipped.push((reader.to_string(), producer.to_string()));
         } else if let Some(upstreams) = depends_on.get_mut(reader) {
             upstreams.insert(producer.to_string());
@@ -1364,6 +1368,58 @@ mod tests {
                 "{seed}"
             );
         }
+    }
+
+    /// #3385: two models write `orders`. Rocky picks the one of that name, but
+    /// the search path may choose the other, so the reader counts for both. A
+    /// `depends_on` entry settles it.
+    #[test]
+    fn blast_radius_includes_the_writer_a_name_tie_break_did_not_pick() {
+        let target = |schema: &str, table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"{table}\"\n")
+        };
+        for (declared, reached) in [("", true), ("depends_on = [\"orders\"]\n", false)] {
+            let reader = format!("{declared}{}", target("s", "reader"));
+            let (_dir, compiled) = compile_models(&[
+                ("orders", "SELECT 1 AS id", &target("staging", "orders")),
+                ("reader", "SELECT id FROM orders", &reader),
+                ("fct", "SELECT id FROM reader", &target("marts", "orders")),
+            ]);
+            let of_fct = blast_radius_of(&compiled, "fct").unwrap().0;
+            assert_eq!(of_fct == ["reader"], reached, "{of_fct:?}");
+            if reached {
+                let order = order(&compiled, "orders");
+                assert_eq!(
+                    order.layers,
+                    vec![vec!["orders"], vec!["reader"], vec!["fct"]]
+                );
+                assert_eq!(
+                    order.skipped,
+                    vec![("reader".to_string(), "fct".to_string())]
+                );
+            }
+        }
+    }
+
+    /// #3385: two guesses that contradict each other order neither model.
+    #[test]
+    fn mutual_guesses_order_neither_model() {
+        let target = |schema: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"orders\"\n")
+        };
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT id FROM orders", &target("staging")),
+            ("b", "SELECT id FROM orders", &target("marts")),
+        ]);
+        let order = order(&compiled, "a");
+        assert_eq!(order.layers, vec![vec!["a", "b"]]);
+        assert_eq!(
+            order.skipped,
+            vec![
+                ("a".to_string(), "b".to_string()),
+                ("b".to_string(), "a".to_string())
+            ]
+        );
     }
 
     /// #3385: a read of the reader's own table name may reach another model

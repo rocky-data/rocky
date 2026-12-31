@@ -147,8 +147,8 @@ pub struct ModelSchema {
     pub reads: Option<HashMap<String, ReadTarget>>,
     /// Models a read of this model may reach although [`Self::reads`] does
     /// not bind it to them (#3059): an ambiguous or unsure read, a binding
-    /// dropped to break a cycle (`D013`), a read of the name of this model's
-    /// own table, which another model writes in another schema (#3385), or a qualified read that several
+    /// dropped to break a cycle (`D013`), a name that another model writes
+    /// too, in another schema (#3385), or a qualified read that several
     /// upstream models write. Not serialized.
     #[serde(skip)]
     pub possible_reads: HashSet<String>,
@@ -625,7 +625,8 @@ impl SemanticGraph {
     /// a binding no read can reach is `false`. A model no read names, such as a `depends_on` entry that
     /// only orders the run, is `true` only when Rocky does not know all the
     /// reader reads ([`ModelSchema::lineage_is_incomplete`]). A read spelled
-    /// with `model`'s name that reaches another table stays `false`.
+    /// with `model`'s name that Rocky knows reaches another table stays
+    /// `false`.
     ///
     /// Surfaces that list what a model reads (LSP hover, quick fixes, AI
     /// prompts) filter the reader's upstream models with this.
@@ -1201,6 +1202,21 @@ pub fn build_semantic_graph(
         // Whether a bare read spelled `read` can reach `m`'s table at all.
         let can_reach =
             |m: &str, read: &str| default_schema.as_ref().is_none_or(|d| d.spells(m, read));
+        // The other models the search path may choose (#3385). A known default
+        // schema settles it: only its writers are reached.
+        let others = |read: &str, binding: &crate::resolve::BareBinding| {
+            bare_reads
+                .other_writers(read, model, binding)
+                .into_iter()
+                .filter(|m| {
+                    can_reach(m, read)
+                        && default_schema
+                            .as_ref()
+                            .is_none_or(|d| d.writers.contains(*m))
+                })
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
         for name in unsure {
             possible_reads.extend(
                 bare_reads
@@ -1208,7 +1224,9 @@ pub fn build_semantic_graph(
                     .filter(|m| *m != model_name && can_reach(m, name))
                     .map(str::to_string),
             );
-            match bare_reads.bind(name, model) {
+            let binding = bare_reads.bind(name, model);
+            possible_reads.extend(others(name, &binding));
+            match binding {
                 crate::resolve::BareBinding::Model(m) => {
                     if can_reach(&m, name) {
                         possible_reads.insert(m);
@@ -1217,12 +1235,7 @@ pub fn build_semantic_graph(
                 crate::resolve::BareBinding::Ambiguous(several) => {
                     possible_reads.extend(several.into_iter().filter(|m| can_reach(m, name)));
                 }
-                crate::resolve::BareBinding::External => possible_reads.extend(
-                    bare_reads
-                        .own_name_writers(name, model)
-                        .filter(|m| can_reach(m, name))
-                        .map(str::to_string),
-                ),
+                crate::resolve::BareBinding::External => {}
             }
         }
         let bound = lineage_result
@@ -1234,6 +1247,7 @@ pub fn build_semantic_graph(
             .filter(|name| !name.contains('.'))
             .map(|name| {
                 let binding = bare_reads.bind(name, model);
+                possible_reads.extend(others(name, &binding));
                 match &binding {
                     crate::resolve::BareBinding::Model(m)
                         if !reader_upstream.contains(m) && can_reach(m, name) =>
@@ -1244,13 +1258,8 @@ pub fn build_semantic_graph(
                         possible_reads
                             .extend(several.iter().filter(|m| can_reach(m, name)).cloned());
                     }
-                    crate::resolve::BareBinding::External => possible_reads.extend(
-                        bare_reads
-                            .own_name_writers(name, model)
-                            .filter(|m| can_reach(m, name))
-                            .map(str::to_string),
-                    ),
-                    crate::resolve::BareBinding::Model(_) => {}
+                    crate::resolve::BareBinding::Model(_)
+                    | crate::resolve::BareBinding::External => {}
                 }
                 if default_schema.is_some()
                     && let crate::resolve::BareBinding::Model(m) = &binding

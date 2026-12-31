@@ -452,27 +452,39 @@ impl<'a> BareReadIndex<'a> {
         bind_bare_read(read, reader, self)
     }
 
-    /// The other models that write a table of `reader`'s own target name, when
-    /// `read` is that name. [`Self::bind`] calls such a read external: it is a
-    /// self-read or a same-named table in another schema, and the search path
-    /// decides. So it may read any of these (#3385). Empty for another read.
-    pub(crate) fn own_name_writers(
+    /// The models that a bare `read` may reach although [`Self::bind`] gave
+    /// `bound` (#3385): the other writers of a table of that name, in another
+    /// schema. The search path decides, and Rocky cannot see it.
+    ///
+    /// Empty when `bound` is an ephemeral model, which is inlined, or a model
+    /// the reader lists in `depends_on`, which settles the choice.
+    pub(crate) fn other_writers(
         &self,
         read: &str,
         reader: &Model,
-    ) -> impl Iterator<Item = &'a str> {
+        bound: &BareBinding,
+    ) -> Vec<&'a str> {
+        let bound = match bound {
+            BareBinding::Model(m)
+                if self.ephemeral.contains(m.as_str()) || reader.config.depends_on.contains(m) =>
+            {
+                return Vec::new();
+            }
+            BareBinding::Model(m) => Some(m.as_str()),
+            BareBinding::External | BareBinding::Ambiguous(_) => None,
+        };
         let exact = self.dialects.matches_names_exactly(&reader.config.name);
-        let own = same_identifier(&reader.config.target.table, read, exact);
         self.by_table
             .get(&fold_identifier(read))
-            .filter(|_| own)
             .into_iter()
             .flatten()
-            .filter(move |m| {
+            .filter(|m| {
                 m.config.name != reader.config.name
+                    && bound != Some(m.config.name.as_str())
                     && same_identifier(&m.config.target.table, read, exact)
             })
             .map(|m| m.config.name.as_str())
+            .collect()
     }
 
     /// The ephemeral models `read` may name, ignoring case and quotes. For a
