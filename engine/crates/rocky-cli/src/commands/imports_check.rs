@@ -635,6 +635,45 @@ mod tests {
         );
     }
 
+    /// #3372: DuckDB's `email.upper()` reads `email`. A call in a schema
+    /// reads its arguments only.
+    #[test]
+    fn e030_fires_for_a_column_read_by_a_dot_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let baseline = producer_snapshot(&["id", "email", "phone"]);
+        let current = producer_snapshot(&["id", "phone"]); // dropped email
+        let config = fixture(dir.path(), &baseline, &current, Some("*"));
+        let e030 = |sql: &str| {
+            imports_diagnostics(
+                &config,
+                dir.path(),
+                &[consumer_model(sql)],
+                &Default::default(),
+            )
+            .iter()
+            .filter(|d| &*d.code == "E030")
+            .count()
+        };
+        for sql in [
+            "SELECT id, email.upper() AS e FROM shop.core.orders",
+            "SELECT o.id, o.email.upper() AS e FROM shop.core.orders o",
+            "SELECT id FROM shop.core.orders WHERE email.length() > 3",
+            "SELECT o.id FROM shop.core.orders o WHERE o.email.length() > 3",
+            "SELECT id, my_schema.my_function(email) AS e FROM shop.core.orders",
+        ] {
+            assert_eq!(e030(sql), 1, "{sql}");
+        }
+        for sql in [
+            "SELECT id, phone.upper() AS p FROM shop.core.orders",
+            "SELECT id, my_schema.my_function(phone) AS p FROM shop.core.orders",
+            "SELECT id, my_schema.left(phone, 3) AS p FROM shop.core.orders",
+            "SELECT id, db.my_schema.left(phone, 3) AS p FROM shop.core.orders",
+            "SELECT id, orders.my_fn(phone) AS p FROM shop.core.orders",
+        ] {
+            assert_eq!(e030(sql), 0, "{sql}");
+        }
+    }
+
     #[test]
     fn select_star_falls_back_to_unfiltered() {
         let dir = tempfile::tempdir().unwrap();

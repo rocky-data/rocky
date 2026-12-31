@@ -180,6 +180,7 @@ impl OperandDialect {
         Self::from_adapter_type(warehouse).map_or_else(
             || ParseDialect {
                 with_names: crate::with_names::rules_of_unruled(warehouse),
+                dot_calls: unruled_may_have_dot_calls(warehouse),
                 ..ParseDialect::UNTARGETED
             },
             Self::parse_dialect,
@@ -245,8 +246,19 @@ impl OperandDialect {
                 UnicodeEscapes::Decode
             },
             with_names: crate::with_names::rules_of(self),
+            // Run on DuckDB 2.0: `email.upper()` is `upper(email)` (#3372).
+            dot_calls: matches!(self, Self::DuckDb),
         }
     }
+}
+
+/// Whether an adapter `type` with no [`OperandDialect`] may read
+/// `email.upper()` as `upper(email)`. ClickHouse and Spark do not have the
+/// form. Any other adapter may load into DuckDB.
+fn unruled_may_have_dot_calls(adapter_type: &str) -> bool {
+    !["clickhouse", "spark"]
+        .iter()
+        .any(|known| adapter_type.eq_ignore_ascii_case(known))
 }
 
 impl From<rocky_sql::transpile::Dialect> for OperandDialect {
@@ -478,11 +490,12 @@ impl OperandTarget {
         if !unruled.is_empty() {
             return !ParseDialect::reads_alike_everywhere(sql);
         }
-        // The `WITH` name rules do not change how the SQL parses (#2696), so
-        // they are set to one value here, as in `agreed_reading`.
+        // The `WITH` name rules (#2696) and dot calls (#3372) do not change how
+        // the SQL parses, so they are set to one value here, as in `agreed_reading`.
         let decode = |d: ParseDialect| ParseDialect {
             unicode_escapes: UnicodeEscapes::Decode,
             with_names: NameRules::IGNORE_CASE,
+            dot_calls: false,
             ..d
         };
         let checked = decode(self.parse_dialect());
@@ -504,11 +517,25 @@ impl OperandTarget {
     /// differently stays as written ([`UnicodeEscapes::AsWritten`], #3019).
     ///
     /// The `WITH` name rules are those of every target together, whatever the
-    /// rest does: they do not change how the SQL parses (#2696).
+    /// rest does: they do not change how the SQL parses (#2696). Dot calls are
+    /// on when any target has them, for the same reason (#3372).
     pub fn parse_dialect(&self) -> ParseDialect {
         ParseDialect {
             with_names: self.with_name_rules(),
+            dot_calls: self.may_have_dot_calls(),
             ..self.agreed_reading()
+        }
+    }
+
+    fn may_have_dot_calls(&self) -> bool {
+        match self {
+            Self::Unconfigured => true,
+            Self::Targets { dialects, unruled } => {
+                dialects.iter().any(|d| d.parse_dialect().dot_calls)
+                    || unruled.iter().any(|a| unruled_may_have_dot_calls(a))
+                    // A target list that names no warehouse says nothing.
+                    || (dialects.is_empty() && unruled.is_empty())
+            }
         }
     }
 
@@ -540,6 +567,7 @@ impl OperandTarget {
             let same_u = ParseDialect {
                 unicode_escapes: first.unicode_escapes,
                 with_names: first.with_names,
+                dot_calls: first.dot_calls,
                 ..dialect
             };
             if same_u != first {
@@ -1332,6 +1360,36 @@ mod tests {
     use rocky_core::models::{Model, ModelConfig, StrategyConfig, TargetConfig};
     use std::collections::HashMap;
     use std::path::PathBuf;
+
+    /// #3372: `email.upper()` can be `upper(email)` when any warehouse of the
+    /// model may be DuckDB. The rule changes no lexer rule, so DuckDB and
+    /// PostgreSQL still agree on one reading.
+    #[test]
+    fn dot_calls_are_on_when_a_target_may_be_duckdb() {
+        use OperandDialect::{Databricks, DuckDb, Postgres, SqlServer};
+        let read = |dialects: &[OperandDialect], unruled: &[&str]| {
+            OperandTarget::Targets {
+                dialects: dialects.to_vec(),
+                unruled: unruled.iter().map(|a| (*a).to_string()).collect(),
+            }
+            .parse_dialect()
+        };
+        assert!(OperandTarget::Unconfigured.parse_dialect().dot_calls);
+        assert!(read(&[DuckDb], &[]).dot_calls);
+        assert!(read(&[Databricks, DuckDb], &[]).dot_calls);
+        assert!(read(&[Databricks], &["my_adapter"]).dot_calls);
+        assert!(!read(&[Databricks], &[]).dot_calls);
+        assert!(!read(&[SqlServer], &["ClickHouse", "spark"]).dot_calls);
+        let both = read(&[DuckDb, Postgres], &[]);
+        assert!(both.dot_calls && both.nested_comments && both.escape_string_constants);
+        assert!(
+            !OperandTarget::Targets {
+                dialects: vec![DuckDb, Postgres],
+                unruled: Vec::new(),
+            }
+            .reads_sql_ambiguously("SELECT 1 /* a /* b */ c */")
+        );
+    }
 
     fn model(name: &str, sql: &str) -> Model {
         Model {
