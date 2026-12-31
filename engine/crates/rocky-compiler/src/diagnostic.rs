@@ -102,14 +102,16 @@ pub const E029: &str = "E029";
 /// consumer ships SQL that reads a column that no longer exists.
 pub const E030: &str = "E030";
 
-/// Imported producer narrowed the type of a column the consumer reads.
+/// Imported producer changed the type of a column the consumer reads, and the
+/// change is not proven to keep every value.
 ///
 /// Emitted by `rocky compile` when an `[imports.<name>]` baseline→snapshot
 /// diff reports a `ColumnTypeChanged { narrowing: true }` on a producer
-/// column that one of the consumer's models references (Int64 → Int32,
-/// Decimal precision shrink, Timestamp → Date, …). The producer's new type
-/// can no longer represent every value the consumer was reading, so the
-/// change can truncate or reject the consumer's data.
+/// column that one of the consumer's models references (Int64 → Int32, fewer
+/// Decimal integer digits, Timestamp → Date, any type → String, …). The
+/// change can alter, truncate or reject the consumer's data. It also fires
+/// when one snapshot has a type for the column and the other has none: Rocky
+/// could not determine that type, so the change is not verified.
 pub const E031: &str = "E031";
 
 /// Imported producer tightened a column the consumer reads from nullable to
@@ -689,8 +691,8 @@ pub const W030: &str = "W030";
 ///
 /// Emitted by `rocky compile` when an `[imports.<name>]` baseline→snapshot
 /// diff reports a `ColumnTypeChanged { narrowing: false }` on a producer
-/// column a consumer model references (Int32 → Int64, Decimal precision
-/// grow, …). The new type holds every value the old one did, so existing
+/// column a consumer model references (Int32 → Int64, more Decimal integer
+/// digits, …). The new type holds every value the old one did, so existing
 /// reads keep working — but the consumer's own declared output type may now
 /// be too small, hence a warning rather than silence.
 pub const W031: &str = "W031";

@@ -1515,13 +1515,13 @@ mod tests {
 
     #[test]
     fn classify_widening_type_change_fails_closed_to_breaking() {
-        // Int64 -> String scores Info (not narrowing) but is NOT additive.
+        // Int32 -> Int64 scores Info (not narrowing) but is NOT additive.
         let f = finding(
             BreakingChange::ColumnTypeChanged {
                 model: "db.s.t".to_string(),
                 column: "c".to_string(),
-                old_type: "Int64".to_string(),
-                new_type: "String".to_string(),
+                old_type: "INT32".to_string(),
+                new_type: "INT64".to_string(),
                 narrowing: false,
             },
             BreakingSeverity::Info,

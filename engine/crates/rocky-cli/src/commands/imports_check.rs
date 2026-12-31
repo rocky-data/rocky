@@ -16,7 +16,7 @@
 //!   | Code | Producer change | Severity | Fires when the consumer… |
 //!   |------|-----------------|----------|--------------------------|
 //!   | E030 | column dropped | error | references the column |
-//!   | E031 | column type narrowed | error | references the column |
+//!   | E031 | column type changed, not proven to keep every value | error | references the column |
 //!   | E032 | nullable → NOT NULL | error | references the column |
 //!   | W030 | column added | info | reads the producer via `SELECT *` |
 //!   | W031 | column type widened | warning | references the column |
@@ -59,6 +59,7 @@ use rocky_core::imports::{
 };
 use rocky_core::model_governance::{DeprecationStatus, deprecation_status};
 use rocky_core::models::Model;
+use rocky_ir::{ProjectIr, RockyType};
 
 /// How a consumer model references a producer target.
 enum Reference {
@@ -73,8 +74,14 @@ enum Reference {
 enum ColumnChange {
     /// Producer dropped the column — E030.
     Dropped,
-    /// Producer narrowed the column's type — E031.
-    Narrowed { old_type: String, new_type: String },
+    /// Producer changed the column's type, and the change is not proven to
+    /// keep every value — E031.
+    Narrowed {
+        old_type: String,
+        new_type: String,
+        /// One side of the change has a type Rocky could not determine.
+        undetermined: bool,
+    },
     /// Producer tightened the column from nullable to NOT NULL — E032.
     Tightened,
     /// Producer widened the column's type — W031.
@@ -106,15 +113,27 @@ impl ColumnChange {
                      producer '{import_name}' ({producer_target}) no longer outputs"
                 ),
             ),
-            ColumnChange::Narrowed { old_type, new_type } => Diagnostic::error(
-                diagnostic::E031,
-                consumer_model,
-                format!(
-                    "model '{consumer_model}' references column '{column}' whose type the imported \
-                     producer '{import_name}' ({producer_target}) narrowed from {old_type} to \
-                     {new_type}; existing values may no longer fit"
-                ),
-            ),
+            ColumnChange::Narrowed {
+                old_type,
+                new_type,
+                undetermined,
+            } => {
+                let reason = if *undetermined {
+                    "Rocky could not determine the type on one side (shown as '?'), so the change \
+                     is not verified"
+                } else {
+                    "existing values may not fit the new type or may change"
+                };
+                Diagnostic::error(
+                    diagnostic::E031,
+                    consumer_model,
+                    format!(
+                        "model '{consumer_model}' references column '{column}' whose type the \
+                         imported producer '{import_name}' ({producer_target}) changed from \
+                         {old_type} to {new_type}; {reason}"
+                    ),
+                )
+            }
             ColumnChange::Tightened => Diagnostic::error(
                 diagnostic::E032,
                 consumer_model,
@@ -156,9 +175,9 @@ impl ColumnChange {
 /// Compute import-contract diagnostics for the consumer project.
 ///
 /// Returns E033 (pin mismatch) plus the cross-team-contract column codes for
-/// producer changes the consumer reads: E030 (dropped), E031 (type narrowed),
-/// E032 (nullable -> NOT NULL), W031 (type widened), and W030 (column added,
-/// for `SELECT *` consumers only). An empty `[imports]` map yields an empty
+/// producer changes the consumer reads: E030 (dropped), E031 (type changed and
+/// not proven to keep every value), E032 (nullable -> NOT NULL), W031 (type
+/// widened), and W030 (column added, for `SELECT *` consumers only). An empty `[imports]` map yields an empty
 /// vec (no work). A missing or unreadable snapshot file yields a warning
 /// diagnostic and skips that import rather than aborting the whole compile.
 pub fn imports_diagnostics(
@@ -258,7 +277,16 @@ pub fn imports_diagnostics_at(
                     narrowing,
                 } => {
                     let change = if narrowing {
-                        ColumnChange::Narrowed { old_type, new_type }
+                        // Read from the types: `?` in the text can also be an
+                        // unknown decimal precision.
+                        let undetermined = column_type(&baseline, &model, &column)
+                            .zip(column_type(&current, &model, &column))
+                            .is_some_and(|(old, new)| undetermined_on_one_side(old, new));
+                        ColumnChange::Narrowed {
+                            old_type,
+                            new_type,
+                            undetermined,
+                        }
                     } else {
                         ColumnChange::Widened { old_type, new_type }
                     };
@@ -423,6 +451,39 @@ fn governance_import_diagnostics(
     }
 }
 
+/// The type of `column` in the model that writes `target`. The last match
+/// wins on both levels, as it does in [`diff_project_ir`].
+fn column_type<'a>(ir: &'a ProjectIr, target: &str, column: &str) -> Option<&'a RockyType> {
+    let model = ir.models.iter().rfind(|m| m.target.full_name() == target)?;
+    let column = model.typed_columns.iter().rfind(|c| c.name == column)?;
+    Some(&column.data_type)
+}
+
+/// Whether a type change has [`RockyType::Unknown`] on one side only, at the
+/// top or at the same place inside a nested type. This picks the wording of
+/// E031, never whether it fires.
+fn undetermined_on_one_side(old: &RockyType, new: &RockyType) -> bool {
+    match (old, new) {
+        (RockyType::Unknown, RockyType::Unknown) => false,
+        (RockyType::Unknown, _) | (_, RockyType::Unknown) => true,
+        (RockyType::Array(old), RockyType::Array(new)) => undetermined_on_one_side(old, new),
+        (RockyType::Map(old_key, old_value), RockyType::Map(new_key, new_value)) => {
+            undetermined_on_one_side(old_key, new_key)
+                || undetermined_on_one_side(old_value, new_value)
+        }
+        // Fields are paired only when both sides list the same names in the
+        // same order. Otherwise the fields themselves are the change.
+        (RockyType::Struct(old), RockyType::Struct(new)) => {
+            old.iter().map(|f| &f.name).eq(new.iter().map(|f| &f.name))
+                && old
+                    .iter()
+                    .zip(new)
+                    .any(|(old, new)| undetermined_on_one_side(&old.data_type, &new.data_type))
+        }
+        _ => false,
+    }
+}
+
 /// Classify a snapshot load failure. A snapshot declaring a too-new format
 /// version is a hard error (E034, fail closed) — silently skipping it would
 /// recreate the "looks enforced, checks nothing" footgun. Every other load
@@ -496,10 +557,7 @@ mod tests {
     use super::*;
     use rocky_core::config::ImportEntry;
     use rocky_core::models::{ModelConfig, SourceConfig, StrategyConfig, TargetConfig};
-    use rocky_ir::{
-        GovernanceConfig, MaterializationStrategy, ModelIr, ProjectIr, RockyType, TargetRef,
-        TypedColumn,
-    };
+    use rocky_ir::{GovernanceConfig, MaterializationStrategy, ModelIr, TargetRef, TypedColumn};
 
     /// Build a producer snapshot whose one model outputs the given columns.
     fn producer_snapshot(columns: &[&str]) -> ProjectIr {
@@ -800,7 +858,81 @@ mod tests {
         let e031: Vec<_> = diags.iter().filter(|d| &*d.code == "E031").collect();
         assert_eq!(e031.len(), 1, "expected one E031, got: {diags:?}");
         assert!(e031[0].message.contains("amount"));
+        assert!(
+            e031[0].message.contains("changed from INT64 to INT32")
+                && !e031[0].message.contains("could not determine"),
+            "{}",
+            e031[0].message
+        );
         assert_eq!(e031[0].severity, diagnostic::Severity::Error);
+    }
+
+    /// The E031 text names a type Rocky could not determine, also a nested
+    /// one. An unknown decimal precision (`DECIMAL(?,2)`) is a known type,
+    /// and a type that is unknown on both sides is not the change.
+    #[test]
+    fn e031_says_when_a_type_could_not_be_determined() {
+        use RockyType::*;
+        let array = |inner| Array(Box::new(inner));
+        let map = |key, value| Map(Box::new(key), Box::new(value));
+        let fields = |fields: &[(&str, RockyType)]| {
+            Struct(
+                fields
+                    .iter()
+                    .map(|(name, data_type)| rocky_ir::StructField {
+                        name: (*name).to_string(),
+                        data_type: data_type.clone(),
+                        nullable: true,
+                    })
+                    .collect(),
+            )
+        };
+        let structure = |a, b| fields(&[("a", a), ("b", b)]);
+        for (old, new, undetermined) in [
+            (Unknown, Int64, true),
+            (Int64, Unknown, true),
+            (array(Unknown), array(Int64), true),
+            (map(String, Int64), map(String, Unknown), true),
+            (structure(Date, Int64), structure(Date, Unknown), true),
+            (DecimalUnsized { scale: Some(2) }, Int64, false),
+            (structure(Unknown, Int64), structure(Unknown, Int32), false),
+            (array(Unknown), Int64, false),
+            // A dropped or moved field is the change, not the `?` beside it.
+            (structure(Unknown, Int64), fields(&[("b", Int64)]), false),
+            (
+                structure(Unknown, Int64),
+                fields(&[("b", Int64), ("a", Unknown)]),
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = fixture(
+                dir.path(),
+                &producer_snapshot_typed(&[("amount", old.clone(), false)]),
+                &producer_snapshot_typed(&[("amount", new.clone(), false)]),
+                None,
+            );
+            let model = consumer_model("SELECT amount FROM shop.core.orders");
+            let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
+            let [e031] = diags.as_slice() else {
+                panic!("{old} to {new}: {diags:?}");
+            };
+            assert_eq!(&*e031.code, "E031", "{old} to {new}");
+            assert!(
+                e031.message
+                    .contains(&format!("changed from {old} to {new}"))
+                    && !e031.message.contains("narrowed"),
+                "{}",
+                e031.message
+            );
+            assert_eq!(
+                e031.message
+                    .contains("Rocky could not determine the type on one side"),
+                undetermined,
+                "{old} to {new}: {}",
+                e031.message
+            );
+        }
     }
 
     #[test]
@@ -1051,5 +1183,70 @@ mod tests {
             .map(|d| d.model.as_str())
             .collect();
         assert_eq!(e030, vec!["eph"], "{:?}", out.diagnostics);
+    }
+
+    /// `rocky compile` fails with E031 when an imported column gains a type:
+    /// `?` to `INT64` is not verified. With no type on either side there is
+    /// no change to report.
+    #[test]
+    fn compile_reports_e031_for_an_imported_column_that_gains_a_type() {
+        for (new, fires) in [(RockyType::Int64, true), (RockyType::Unknown, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let baseline = producer_snapshot_typed(&[("amount", RockyType::Unknown, true)]);
+            let current = producer_snapshot_typed(&[("amount", new, true)]);
+            for (file, ir) in [("baseline.json", &baseline), ("current.json", &current)] {
+                std::fs::write(root.join(file), serde_json::to_string_pretty(ir).unwrap()).unwrap();
+            }
+            std::fs::write(
+                root.join("rocky.toml"),
+                "[adapter]\ntype = \"duckdb\"\npath = \":memory:\"\n\n\
+                 [pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\
+                 target = { adapter = \"default\" }\n\n\
+                 [imports.orders]\npath = \".\"\nsnapshot = \"current.json\"\n\
+                 baseline = \"baseline.json\"\n",
+            )
+            .unwrap();
+            let models = root.join("models");
+            std::fs::create_dir_all(&models).unwrap();
+            std::fs::write(
+                models.join("shipments.sql"),
+                "SELECT amount FROM shop.core.orders",
+            )
+            .unwrap();
+            std::fs::write(
+                models.join("shipments.toml"),
+                "[target]\ncatalog = \"c\"\nschema = \"s\"\n\n\
+                 [[sources]]\ncatalog = \"shop\"\nschema = \"core\"\ntable = \"orders\"\n",
+            )
+            .unwrap();
+            let out = crate::commands::compile_output(
+                Some(&root.join("rocky.toml")),
+                &root.join("state.redb"),
+                &models,
+                None,
+                None,
+                false,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+            let e031: Vec<&str> = out
+                .diagnostics
+                .iter()
+                .filter(|d| &*d.code == "E031")
+                .map(|d| &*d.message)
+                .collect();
+            assert_eq!(out.has_errors, fires, "{:?}", out.diagnostics);
+            assert_eq!(e031.len(), usize::from(fires), "{:?}", out.diagnostics);
+            if let [message] = e031.as_slice() {
+                assert!(
+                    message.contains("changed from ? to INT64")
+                        && message.contains("Rocky could not determine the type"),
+                    "{message}"
+                );
+            }
+        }
     }
 }
