@@ -1050,10 +1050,11 @@ enum Command {
         semantic: bool,
         /// State the intent of this change, and check it on the data.
         /// **Experimental.** The only value is `refactor`: the change must
-        /// keep each changed model's output schema and rows. Rocky builds
-        /// each changed model from `--base` and from the working tree, in
-        /// one DuckDB transaction, and compares the outputs exactly. The
-        /// result goes under `intent_check` in the JSON output.
+        /// keep each changed model's output schema and rows. Rocky runs
+        /// each changed model's SQL from `--base` and from the working tree,
+        /// with read-only statements, and compares the outputs exactly. It
+        /// creates no table. The result goes under `intent_check` in the
+        /// JSON output.
         ///
         /// Report-only: the verdict relaxes no gate and never changes the
         /// exit code. The intent is recorded in the persisted plan; the

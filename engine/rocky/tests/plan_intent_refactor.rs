@@ -208,19 +208,6 @@ fn cte_and_alias_refactor_matches() {
     assert_eq!(m["rows_only_in_head"], 0);
     assert_eq!(check["summary"]["match"], 1);
 
-    // (12) No temporary build table leaks into the project database.
-    let conn = duckdb::Connection::open(p.dir().join("fixture.duckdb")).expect("reopen");
-    let leaked: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'rocky_ic_%'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("count");
-    assert_eq!(leaked, 0);
-    // Release the file lock before the next `rocky plan` opens the database.
-    drop(conn);
-
     // The table renderer carries the verdict and the caveat.
     let text = p.plan("table", &["--intent", "refactor"]);
     assert!(
@@ -287,7 +274,7 @@ fn random_is_nondeterministic() {
 }
 
 /// (5) `current_timestamp` is volatile even though DuckDB pins it inside
-/// one transaction, so both builds would agree.
+/// one statement, so both sides of the compare would agree.
 #[test]
 fn current_timestamp_is_nondeterministic() {
     let p = Project::new();
