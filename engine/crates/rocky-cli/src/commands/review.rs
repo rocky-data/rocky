@@ -1202,7 +1202,7 @@ fn compute_review_findings(
     // project, say) and has no models directory used to skip before git was
     // read. Its base is still read, because a replication `--all` run can
     // execute models from that directory, so deleting them is still gated.
-    // But a base it cannot read (a `--base-ref` that does not exist locally,
+    // But a base it cannot read (a `--base` that does not exist locally,
     // or a git read failure) skips, as it did before, instead of refusing.
     // A project with no `rocky.toml` is not lenient: `models/` is its models
     // directory by default.
@@ -3208,7 +3208,7 @@ mod tests {
         Ok(())
     }
 
-    /// A `--base-ref` that names no commit (a typo such as `mian`) refuses
+    /// A `--base` that names no commit (a typo such as `mian`) refuses
     /// `--approve`. Before, git's failure read as "no models at base", the
     /// compare was skipped, and the marker recorded zero breaking changes.
     #[tokio::test]
