@@ -121,6 +121,8 @@ rocky backfill --model fct_orders --from 2026-07-01 --to 2026-07-07
 | `--no-downstream` | `bool` | `false` | Rebuild only the named/seed models, not their downstream closure. |
 | `--models <DIR>` | `path` | `models` | Models directory to compose the backfill against. |
 
+The closure also includes a model that may read one of its tables, when Rocky cannot tell which table the read reaches. An example is `FROM "orders"` beside `WITH orders AS (…)` on Snowflake.
+
 A backfill re-runs **existing** recipes over a scoped window — it never rewrites SQL. The plan is **always review-gated, regardless of policy**: a backfill can hide blast radius behind a routine-looking recovery, so it always requires `rocky review <plan-id> --approve` before `rocky apply`. Once approved, execution reuses the standard run path (classified retry and failure containment included).
 
 ---

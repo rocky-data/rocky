@@ -1389,6 +1389,88 @@ scope = { tags = { layer = "bronze" } }
 effect = "allow"
 "#;
 
+    /// #3385: on Snowflake `"orders"` beside a `WITH` name `orders` is the
+    /// table or the `WITH` name, depending on a session setting. The reader
+    /// counts, so the ceiling asks for a review, as it does with no `WITH`.
+    #[test]
+    fn a_read_that_may_be_a_with_name_counts_against_the_ceiling() {
+        const RULE: &str = r#"
+[adapter]
+type = "snowflake"
+account = "example"
+
+[pipeline.p]
+type = "transformation"
+models = "models/**"
+
+[pipeline.p.target]
+adapter = "default"
+
+[policy]
+version = 1
+
+[[policy.rules]]
+principal = "agent"
+capability = "schema_change.additive"
+scope = { models = ["orders"], max_downstreams = 0 }
+effect = "allow"
+"#;
+        let check = |mart: &str| {
+            let (dir, config) = config_with(RULE);
+            let models = dir.path().join("models");
+            fs::create_dir_all(&models).unwrap();
+            for (name, sql) in [
+                ("orders", "SELECT 1 AS id, 2 AS status"),
+                ("mart", mart),
+                ("leaf", "SELECT status FROM mart"),
+            ] {
+                fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+                fs::write(
+                    models.join(format!("{name}.toml")),
+                    format!(
+                        "name = \"{name}\"\n[target]\ncatalog = \"w\"\nschema = \"s\"\n\
+                         table = \"{name}\"\n"
+                    ),
+                )
+                .unwrap();
+            }
+            let out = compute_policy_check(
+                &config,
+                &models,
+                PolicyPrincipal::Agent,
+                PolicyCapability::SchemaChangeAdditive,
+                "orders",
+            )
+            .unwrap();
+            // The gate of `rocky apply` and `rocky run` counts the same.
+            let dialects = crate::commands::compile::target_dialects_at(&config);
+            let gate = crate::commands::apply::model_attributes(
+                &models,
+                None,
+                &dialects,
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                gate["orders"].reachable_downstreams,
+                out.model_attributes.reachable_downstreams
+            );
+            (out.model_attributes.reachable_downstreams, out.effect)
+        };
+
+        let review = (Some(2), PolicyEffect::RequireReview);
+        assert_eq!(check("SELECT status FROM \"orders\""), review);
+        assert_eq!(
+            check("WITH orders AS (SELECT 1 AS id) SELECT status FROM \"orders\""),
+            review
+        );
+        // The `WITH` name on every setting: no read of the model.
+        assert_eq!(
+            check("WITH orders AS (SELECT 1 AS status) SELECT status FROM orders"),
+            (Some(0), PolicyEffect::Allow)
+        );
+    }
+
     /// `rocky policy check` compiles first and requires the target model
     /// to exist — the property that makes it the POST-draft confirmation
     /// only, never a cold-start oracle (the product posture verifier

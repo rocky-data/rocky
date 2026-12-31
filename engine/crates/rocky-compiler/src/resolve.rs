@@ -451,6 +451,17 @@ impl<'a> BareReadIndex<'a> {
     pub fn bind(&self, read: &str, reader: &Model) -> BareBinding {
         bind_bare_read(read, reader, self)
     }
+
+    /// The ephemeral models `read` may name, ignoring case and quotes. For a
+    /// read that may be a `WITH` name or a table: its spelling is not kept at
+    /// every depth, so [`Self::bind`]'s exact match can miss one.
+    pub(crate) fn ephemerals_like(&self, read: &str) -> impl Iterator<Item = &'a str> {
+        let folded = fold_identifier(read);
+        self.ephemeral
+            .iter()
+            .copied()
+            .filter(move |name| fold_identifier(name) == folded)
+    }
 }
 
 /// What a bare read binds to.
@@ -636,7 +647,9 @@ fn extract_deps_from_lineage(
             // A `WITH` name on some warehouses, a table on others (#2696).
             // No compile edge: compile edges are seeded before the physical
             // ones and outrank an exact read, so a guess here could reverse a
-            // true order. `physical_edges` orders it in its weakest tier.
+            // true order. `physical_edges` orders it in its weakest tier, and
+            // `SemanticGraph::possible_readers` keeps the reader in every
+            // count of what a change reaches (#3385).
             lineage::TableBinding::Unsure => None,
             lineage::TableBinding::Physical => Some(&table_ref.name),
         }

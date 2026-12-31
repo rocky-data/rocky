@@ -1001,30 +1001,39 @@ pub(crate) fn compile_project_with_schemas(
 /// The `(direct, transitive)` downstream model sets for `model`, or `None`
 /// when the model is absent from the compiled graph. Both lists are sorted and
 /// deduplicated; neither includes `model` itself.
+///
+/// A model that only may read another one counts as its reader (#3385): the
+/// `max_downstreams` ceiling and the backfill closure rest on this set, and a
+/// reader left out of it reads as "not affected".
 pub(crate) fn blast_radius_of(
     result: &compile::CompileResult,
     model: &str,
 ) -> Option<(Vec<String>, Vec<String>)> {
-    let schema = result.semantic_graph.model_schema(model)?;
+    let graph = &result.semantic_graph;
+    graph.model_schema(model)?;
+    let readers = |name: &str| -> Vec<String> {
+        let known = graph
+            .model_schema(name)
+            .map_or(&[][..], |schema| schema.downstream.as_slice());
+        known
+            .iter()
+            .chain(graph.possible_readers(name))
+            .cloned()
+            .collect()
+    };
 
-    let mut direct: Vec<String> = schema.downstream.clone();
+    let mut direct = readers(model);
     direct.sort();
     direct.dedup();
 
     // BFS the transitive downstream closure.
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = schema.downstream.iter().cloned().collect();
+    let mut queue: VecDeque<String> = direct.iter().cloned().collect();
     while let Some(m) = queue.pop_front() {
         if !seen.insert(m.clone()) {
             continue;
         }
-        if let Some(s) = result.semantic_graph.model_schema(&m) {
-            for d in &s.downstream {
-                if !seen.contains(d) {
-                    queue.push_back(d.clone());
-                }
-            }
-        }
+        queue.extend(readers(&m).into_iter().filter(|d| !seen.contains(d)));
     }
     seen.remove(model);
     let transitive: Vec<String> = seen.into_iter().collect();
