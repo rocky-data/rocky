@@ -5835,7 +5835,10 @@ mod tests {
         touch_plan_file(root, "repl");
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
         {
-            // The real replication gate path, through the held-store evaluator.
+            // The real replication gate path, through the held-store evaluator,
+            // with the place that gives the target the model's attributes.
+            let places =
+                crate::commands::apply::config_model_places(Some(&cfg), &config_path).unwrap();
             let ledger = StateStore::open(&state_path).unwrap();
             let touched: BTreeMap<String, PolicyCapability> =
                 [("orders".to_string(), PolicyCapability::Apply)]
@@ -5853,7 +5856,10 @@ mod tests {
                 &Default::default(),
                 &ledger,
                 &[],
-                crate::commands::apply::GateSubjects::ReplicationTargets(&Default::default()),
+                crate::commands::apply::GateSubjects::ReplicationTargets {
+                    external: &Default::default(),
+                    places: &places,
+                },
                 &mut Vec::new(),
             );
             let rows = ledger.list_policy_decisions().unwrap();
