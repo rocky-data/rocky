@@ -218,12 +218,13 @@ CI is path-filtered. The paths your PR touches decide which workflows run. Every
 | `integrations/dagster/**` | `dagster-ci.yml` | pytest and ruff |
 | `editors/vscode/**` | `vscode-ci.yml` | compile, vitest unit tests, the electron integration tests, eslint |
 | `docs/**` | `docs-build.yml` | an Astro build of the docs site |
-| `scripts/**` | `scripts-ci.yml` | shellcheck, and a self-test of the soak-verdict script |
+| `scripts/**` | `scripts-ci.yml` | shellcheck, and the self-tests of the soak-verdict, automatic review and merge check scripts |
 | `.agents/skills/**` or `.claude/skills/**` (root, `engine/`, `editors/vscode/`) | `skills-mirror-drift.yml` | diffs each `.agents/skills` tree against its `.claude/skills` twin and fails unless every pair is byte-identical |
 | `engine/**`, `schemas/**`, `justfile`, `examples/playground/pocs/**`, or a generated binding | `codegen-drift.yml` | re-runs `just codegen` and `just regen-fixtures`, then fails on any diff |
 | `examples/playground/pocs/**` | `poc-counts-drift.yml` | recounts the POCs and fails on any diff |
 | every PR to `main` | `attribution-gate.yml` | fails if the PR title, body or a commit message carries an agent attribution line, an agent session trailer, an agent session link or a local path, or if a commit author or committer is an agent identity (a squash merge would credit it as a co-author on `main`). One exception: the PR body may end with the exact footer of Claude Code's cloud |
 | every issue, comment and review, plus every 6 hours | `attribution-comment-gate.yml` | fails if the posted text carries the same lines, links or paths. One exception: the body of an issue or a PR may end with the exact footer of Claude Code's cloud. It cannot stop the post. A per-post run fails in the Actions tab; the 6-hourly sweep of recent posts notifies the maintainer. Fix the post by editing it |
+| every open PR to `main`, after a PR comment, a push to `main` or a timer | `merge-checks.yml` | reports `Review verdict` and `Held for the maintainer` on the head commit. Both are report-only and always neutral |
 | `engine/evals/**` or `engine/crates/rocky-mcp/**` | `engine-evals.yml` | the eval harness self-test and the structured-error contract |
 | the recipe-manifest surface (`rocky-verify`, `recipe_identity.rs`, `history.rs`, `examples/audit-sample/**`) | `manifest-conformance.yml` | builds `rocky` and `rocky-verify`, then runs the conformance script |
 
@@ -235,6 +236,33 @@ The table covers the common cases. Each workflow in `.github/workflows/` holds i
 - The credential-containment policy checks run on every PR.
 
 Benchmarks run only on a PR labelled `perf` (`engine-bench.yml`). Coverage, the dependency audit, and a POC smoke run happen weekly (`engine-weekly.yml`).
+
+### Maintainer: the merge checks
+
+`merge-checks.yml` writes two check runs on the head commit of each open PR to `main`. They are report-only: the title says what each one would do, and neither blocks a merge.
+
+| Check | Passes when |
+|---|---|
+| `Review verdict` | the newest review record by the maintainer's account is CLEAN and covers the head |
+| `Held for the maintainer` | nothing in the PR needs the maintainer |
+
+A review record is a PR comment or review with these lines:
+
+```
+Verdict: CLEAN | CLEAN with nits | BLOCK
+Head <sha>
+ruling: none | <kind>
+```
+
+- A record covers the head when it names it, or when the changed lines are the same as at the commit it names. `engine/CHANGELOG.md` is left out of that comparison.
+- With no covering record, `Review verdict` waits.
+- `Review verdict` passes with the note "not decided", and `Held for the maintainer` fails, when a record names a ruling kind, when the newest clean record has no `ruling: none`, for a Dependabot PR, and for a PR with the label `blocked-decision`.
+- A PR is also held when it changes a held path or a release version, comes from another account or a fork, or closes an issue with the label `blocked-decision`. `decide()` and the lists in `scripts/merge_checks/merge_checks.py` have every reason.
+- Every read that fails holds the PR. The note names the read.
+
+A new commit, a label, and an edited title or body have no trigger of their own. The timer picks them up. To refresh at once, run `gh workflow run merge-checks.yml -f pr=<number>`. To see both results without writing them, run `python3 -I scripts/merge_checks/merge_checks.py evaluate --pr <number>`.
+
+`MODE` in `merge-checks.yml` is the switch. Set it to `enforce`, and see real conclusions on open PRs, before a ruleset requires the checks.
 
 ### Maintainer: approve CI for a first-time fork contributor
 

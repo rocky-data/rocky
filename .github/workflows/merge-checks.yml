@@ -1,0 +1,108 @@
+name: merge-checks
+
+# Reports two results on the head commit of each open pull request against `main`:
+#   Review verdict           does the newest review record cover this head, and what does it say
+#   Held for the maintainer  does anything in the pull request need the maintainer
+# The rules are in scripts/merge_checks/merge_checks.py, `decide()`. CONTRIBUTING.md has a summary.
+#
+# Every trigger runs the copy of this file and of the script that is on `main`. The pull request is
+# never checked out: its commits are fetched and compared as data. A run reports on `main`, so the
+# script writes the results to the pull request's head commit.
+#
+# A new commit, a label and an edited title or body have no trigger here: `pull_request` would run the
+# pull request's own copy. They wait for the timer, a comment, a push to `main` or a start by hand:
+#   gh workflow run merge-checks.yml -f pr=<number>
+
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+  issues:
+    types: [labeled, unlabeled]
+  push:
+    branches: [main]
+  # GitHub can start a timer late or skip it.
+  schedule:
+    - cron: '7,22,37,52 0-23 * * 0-6'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number. Empty means every open one
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+env:
+  # The switch. `report`: both checks are always neutral and block nothing.
+  # `enforce`: real conclusions. Change it before a ruleset requires the checks.
+  MODE: report
+
+jobs:
+  pick:
+    name: Pick the pull requests
+    # An event on an issue counts only for a pull request's comment or the label that holds one.
+    if: >-
+      github.ref == 'refs/heads/main'
+      && (github.event_name != 'issue_comment' || github.event.issue.pull_request)
+      && (github.event_name != 'issues' || github.event.label.name == 'blocked-decision')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.pick.outputs.prs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: scripts/merge_checks
+
+      - name: List the pull requests to evaluate
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event_name == 'issue_comment' && github.event.issue.number || inputs.pr }}
+        run: |
+          python3 -I scripts/merge_checks/merge_checks.py pick > picked.txt
+          cat picked.txt
+          cat picked.txt >> "$GITHUB_OUTPUT"
+
+  evaluate:
+    name: Evaluate
+    needs: pick
+    if: needs.pick.outputs.prs != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        pr: ${{ fromJSON(needs.pick.outputs.prs) }}
+    # One evaluation at a time for each pull request. Each one reads the present state after it starts,
+    # so the last one to write is also the newest. A waiting one may be replaced by a newer one.
+    concurrency:
+      group: merge-checks-${{ matrix.pr }}
+      cancel-in-progress: false
+    permissions:
+      checks: write
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      # Full history of `main` without file contents, to find merge bases.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: scripts/merge_checks
+
+      - name: Evaluate the pull request and write both results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ matrix.pr }}
+        run: python3 -I scripts/merge_checks/merge_checks.py evaluate --pr "$PR" --mode "$MODE" --write
