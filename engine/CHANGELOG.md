@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **history:** `rocky history --model <name>` no longer prints a status with extra quotes, such as `"\"success\""` (#3373). It now prints `success` or `failed`, as the `models` list of `rocky history` does. This covers the table, the JSON, `GET /api/v1/models/{name}/history` and the MCP `history` tool. The VS Code run marker above a model now shows a success or a failure. The status of a whole run is unchanged (`Success`, `PartialFailure`, `Failure`).
+
 ## [1.99.0] — 2026-12-30
 
 ### Added
