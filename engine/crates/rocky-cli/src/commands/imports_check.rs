@@ -666,6 +666,9 @@ mod tests {
         for sql in [
             "SELECT id, phone.upper() AS p FROM shop.core.orders",
             "SELECT id, my_schema.my_function(phone) AS p FROM shop.core.orders",
+            "SELECT id, my_schema.left(phone, 3) AS p FROM shop.core.orders",
+            "SELECT id, db.my_schema.left(phone, 3) AS p FROM shop.core.orders",
+            "SELECT id, orders.my_fn(phone) AS p FROM shop.core.orders",
         ] {
             assert_eq!(e030(sql), 0, "{sql}");
         }

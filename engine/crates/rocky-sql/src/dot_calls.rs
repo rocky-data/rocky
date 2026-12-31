@@ -14,18 +14,22 @@
 //!
 //! | Written | Read as |
 //! |---|---|
-//! | `c.email.f()`, `c` a relation of the statement | `f(c.email)` |
-//! | `email.f()`, `f` a built-in function | `f(email)` |
-//! | `s.name.f()`, `f` a built-in function (`s` a struct) | `f(s.name)` |
-//! | `main.f(x)`, `system.f(x)`, `db.main.f(x)` | a schema-qualified call |
-//! | anything else, as `my_schema.my_function(x)` | not known |
+//! | `c.email.f(x)`, `c` a relation of the statement | `f(c.email, x)` |
+//! | `email.f()`, `f` a built-in function, no column argument | `f(email)` |
+//! | `main.f(x)`, `system.f(x)`, `f` a built-in function | a call in a schema |
+//! | `c.to_json()`, `c` a relation of the statement | the whole row of `c` |
+//! | anything else, as `q.f(x)` or `q.r.f(x)` | not known |
+//!
+//! The last row can be a function in a schema, or a dot call: of a macro, of a
+//! struct field, or with another column as argument. Those calls stay as
+//! written, and [`DotCalls::unsure`] lists the column each may read. A caller
+//! that needs every read adds it, and lineage marks a gap.
+//!
+//! `db.main.f(x)` is in the last row too: `db` can be a struct with a field
+//! `main`.
 //!
 //! A chain, as `email.trim().upper()`, is not one of these: the parser gives it
 //! a shape that holds `email` as an expression of its own, so it is read.
-//!
-//! The last row can be a function in a schema or a dot call of a macro. Those
-//! calls stay as written, and [`DotCalls::unsure`] lists what they may read,
-//! so a caller that needs a complete set of reads can add it.
 
 use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
@@ -55,13 +59,12 @@ static DUCKDB_FUNCTIONS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DotCalls {
     /// The columns that calls left as written may read, lower-cased: `q` for
-    /// `q.f(x)`, which is a column or a schema.
+    /// `q.f(x)` and `q.r.f(x)`, where `q` is a column, a schema or a database.
     pub(crate) unsure: BTreeSet<String>,
-    /// A call left as written has no column among its arguments, as
-    /// `email.my_macro()`. If it is a dot call, the read has no other trace.
-    pub(crate) unsure_read_untraced: bool,
     /// The receiver of a call is the name of a relation, as in `c.to_json()`.
-    /// DuckDB then passes the whole row, unless a column has that name.
+    /// DuckDB then passes the whole row, unless a column has that name. Not
+    /// set for `c.my_function(x)` with a column in `x`: that is far more
+    /// likely a function in a schema `c`.
     pub(crate) reads_relation: bool,
 }
 
@@ -102,17 +105,22 @@ fn expand_call(function: &mut Function, relations: &HashSet<String>, found: &mut
         return;
     };
     let on_relation = relations.contains(&head);
-    if on_relation && parts.len() == 1 {
-        found.reads_relation = true;
-    }
     let built_in = DUCKDB_FUNCTIONS.contains(name.value.to_lowercase().as_str());
-    let on_relation_column = on_relation && parts.len() > 1;
-    if !on_relation_column && built_in && names_built_in(&parts) {
-        // `main.upper(x)`: a schema-qualified call.
-        return;
-    }
-    if !on_relation_column && !built_in {
-        found.unsure_read_untraced |= !reads_a_column(&function.args);
+    let is_dot_call = match parts.as_slice() {
+        [_] if built_in && (head == "main" || head == "system") => {
+            // DuckDB finds the function there, so this is no column.
+            return;
+        }
+        // Another column as argument could as well be the argument of a
+        // function in a schema: `my_schema.left(email, 3)`.
+        [_] => built_in && !on_relation && !reads_a_column(&function.args),
+        [_, _] => on_relation,
+        _ => false,
+    };
+    if !is_dot_call {
+        if on_relation && parts.len() == 1 && (built_in || !reads_a_column(&function.args)) {
+            found.reads_relation = true;
+        }
         found.unsure.insert(head);
         return;
     }
@@ -140,18 +148,6 @@ fn expand_call(function: &mut Function, relations: &HashSet<String>, found: &mut
         }
     }
     function.name = ObjectName(vec![ObjectNamePart::Identifier(name)]);
-}
-
-/// Whether `qualifier` names a schema that holds the built-in functions:
-/// `main`, `system` or `<database>.main`. DuckDB finds the function there, so
-/// it never reads such a qualifier as a column.
-fn names_built_in(qualifier: &[Ident]) -> bool {
-    let is = |ident: &Ident, name: &str| ident.value.eq_ignore_ascii_case(name);
-    match qualifier {
-        [schema] => is(schema, "main") || is(schema, "system"),
-        [_, schema] => is(schema, "main"),
-        _ => false,
-    }
 }
 
 fn reads_a_column(args: &FunctionArguments) -> bool {
@@ -222,12 +218,12 @@ mod tests {
                 "SELECT my_macro(t.email) FROM s.t",
             ),
             (
-                "SELECT s.name.upper() FROM t",
-                "SELECT upper(s.name) FROM t",
+                "SELECT id FROM t WHERE email.substr(1, 2) = 'a'",
+                "SELECT id FROM t WHERE substr(email, 1, 2) = 'a'",
             ),
             (
-                "SELECT id FROM t WHERE email.substr(1, n.abs()) = 'a'",
-                "SELECT id FROM t WHERE substr(email, 1, abs(n)) = 'a'",
+                "SELECT c.email.concat(c.id.abs()) FROM t AS c",
+                "SELECT concat(c.email, abs(c.id)) FROM t AS c",
             ),
             (
                 "SELECT n.sum() FILTER (WHERE id = 1) FROM t",
@@ -243,24 +239,25 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_qualified_call_stays_as_written() {
-        for (sql, unsure, untraced) in [
+    fn a_call_that_may_be_in_a_schema_stays_as_written() {
+        for (sql, unsure) in [
+            // DuckDB finds the built-in function in these schemas.
+            ("SELECT main.upper(email) FROM t", None),
+            ("SELECT system.random() FROM t", None),
             (
                 "SELECT my_schema.my_function(email) FROM t",
                 Some("my_schema"),
-                false,
             ),
-            (
-                "SELECT db.my_schema.my_function(email) FROM t",
-                Some("db"),
-                false,
-            ),
-            // DuckDB finds the built-in function in these schemas.
-            ("SELECT main.upper(email) FROM t", None, false),
-            ("SELECT system.main.upper(email) FROM t", None, false),
-            ("SELECT main.random() FROM t", None, false),
-            // A dot call of a macro, or a function with no column argument.
-            ("SELECT email.my_macro(3) FROM t", Some("email"), true),
+            ("SELECT my_schema.left(email, 3) FROM t", Some("my_schema")),
+            ("SELECT db.my_schema.left(email, 3) FROM t", Some("db")),
+            // The other reading of the same shapes: a dot call.
+            ("SELECT email.my_macro(3) FROM t", Some("email")),
+            ("SELECT email.concat(id) FROM t", Some("email")),
+            ("SELECT s.name.upper() FROM t", Some("s")),
+            // `s` can be a struct with a field `main`.
+            ("SELECT s.main.upper() FROM t", Some("s")),
+            // A schema with the name of a table.
+            ("SELECT t.my_function(email) FROM t", Some("t")),
         ] {
             let (printed, found) = expand(sql);
             assert_eq!(printed, sql);
@@ -268,7 +265,6 @@ mod tests {
                 found,
                 DotCalls {
                     unsure: unsure.map(str::to_string).into_iter().collect(),
-                    unsure_read_untraced: untraced,
                     reads_relation: false,
                 },
                 "{sql}"

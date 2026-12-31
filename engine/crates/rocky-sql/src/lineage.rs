@@ -1097,9 +1097,9 @@ pub fn extract_lineage_with(sql: &str, dialect: ParseDialect) -> Result<LineageR
                     .iter()
                     .any(|r| r.source_table.is_none())
                 || result.reads_listed_name
-                // `email.my_macro()` may read the column `email`, and
+                // `email.my_macro(id)` may read the column `email`, and
                 // `c.to_json()` the whole row of `c` (#3372).
-                || dot_calls.unsure_read_untraced
+                || !dot_calls.unsure.is_empty()
                 || dot_calls.reads_relation;
             if unattributed {
                 gaps.insert(LineageGap::UnattributedColumn);
@@ -4387,31 +4387,39 @@ mod tests {
         assert_eq!(result.row_selection[0].kind, RowSelectionKind::Filter);
     }
 
-    /// #3372: a schema-qualified call reads its arguments and nothing else. A
-    /// call that may be the only trace of a column read is a gap.
+    /// #3372: a call that may be a dot call or a function in a schema keeps
+    /// the edges of its arguments, invents none, and is a gap.
     #[test]
     fn a_call_that_may_be_a_dot_call_is_a_gap() {
         for sql in [
             "SELECT my_schema.my_function(email) AS e FROM customers",
+            "SELECT my_schema.left(email, 3) AS e FROM customers",
+            "SELECT db.my_schema.left(email, 3) AS e FROM customers",
+            "SELECT email.my_macro(id) AS e FROM customers",
             "SELECT id FROM customers WHERE my_schema.my_function(email)",
+            "SELECT id FROM customers WHERE email.my_macro(3)",
+            "SELECT s.main.upper() AS e FROM customers",
+            "SELECT c.to_json() AS j FROM customers c",
         ] {
             let read = |dot_calls| {
                 let dialect = ParseDialect {
                     dot_calls,
                     ..ParseDialect::UNTARGETED
                 };
-                format!("{:?}", extract_lineage_with(sql, dialect).unwrap())
+                extract_lineage_with(sql, dialect).unwrap()
             };
-            assert_eq!(read(true), read(false), "{sql}");
-            assert_eq!(gaps(sql), vec![], "{sql}");
+            let (on, off) = (read(true), read(false));
+            assert_eq!(on.columns, off.columns, "{sql}");
+            assert_eq!(on.row_selection, off.row_selection, "{sql}");
+            assert_eq!(off.lineage_gaps, Some(vec![]), "{sql}");
+            assert_eq!(
+                on.lineage_gaps,
+                Some(vec![LineageGap::UnattributedColumn]),
+                "{sql}"
+            );
         }
-        for sql in [
-            "SELECT email.my_macro() AS e FROM customers",
-            "SELECT id FROM customers WHERE email.my_macro(3)",
-            "SELECT c.to_json() AS j FROM customers c",
-        ] {
-            assert_eq!(gaps(sql), vec![LineageGap::UnattributedColumn], "{sql}");
-        }
+        // DuckDB finds the built-in function in `main`.
+        assert_eq!(gaps("SELECT main.upper(email) AS e FROM customers"), vec![]);
     }
 
     /// #3372: the impact check sees a column named only by a dot call.

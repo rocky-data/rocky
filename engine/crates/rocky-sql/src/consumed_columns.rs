@@ -482,6 +482,24 @@ mod tests {
             complete_union("SELECT main.upper(email) AS e FROM p.marts.customers"),
             names(&["email"])
         );
+        for (sql, read) in [
+            // `s` can be a struct with a field `main`: the read must be there.
+            (
+                "SELECT id, s.main.upper() AS e FROM p.marts.customers",
+                &["id", "s"][..],
+            ),
+            (
+                "SELECT id, db.my_schema.left(email, 3) AS e FROM p.marts.customers",
+                &["db", "email", "id"][..],
+            ),
+            // A schema with the name of the table.
+            (
+                "SELECT id, customers.my_fn(email) AS e FROM p.marts.customers",
+                &["customers", "email", "id"][..],
+            ),
+        ] {
+            assert_eq!(complete_union(sql), names(read), "{sql}");
+        }
         // One column per source, and the join stays attributable.
         assert_eq!(
             complete_union("SELECT my_schema.f(a.x) AS e FROM s.a JOIN s.b ON a.id = b.id"),
