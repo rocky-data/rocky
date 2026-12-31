@@ -4,6 +4,7 @@ pub mod cte_names;
 pub mod defer;
 pub mod determinism;
 pub mod dialect;
+pub mod dot_calls;
 pub mod ephemeral;
 pub mod lineage;
 pub mod lineage_complete;
