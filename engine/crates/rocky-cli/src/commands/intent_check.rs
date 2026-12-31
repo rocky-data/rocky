@@ -11,14 +11,14 @@
 //!                                 3. compare: both sides in one statement
 //! ```
 //!
-//! The check creates no table and opens no transaction. The model SQL runs
-//! only as a subquery, and it is the only item of its `FROM` clause. So it
+//! The check creates no table. The model SQL runs only as a subquery, and it is the only item of its `FROM` clause. So it
 //! cannot read a name or a column that the check adds ([`output_of`]).
-//! No rollback can undo a write, so the schema read comes first: the
-//! warehouse's own parser refuses text that is not one complete query
-//! ([`WarehouseAdapter::describe_query`]). One side effect is left: a view
-//! or macro that calls `nextval()` advances its sequence. DuckDB does not
-//! undo that in a rollback either.
+//!
+//! Two guards stop a write. The schema read comes first: the warehouse's own
+//! parser refuses text that is not one complete query
+//! ([`WarehouseAdapter::describe_query`]). That text can still call
+//! `nextval()` through a view or a macro. So each statement runs in its own
+//! read-only transaction, where DuckDB refuses the change ([`read_only`]).
 //!
 //! The predicate for `refactor`: the same schema (column names, types and
 //! order), and equal multisets of rows. Equality is exact (RV2-D4).
@@ -786,13 +786,33 @@ async fn compare_sides(
     })
 }
 
+/// Run one statement in its own read-only transaction. DuckDB refuses any
+/// change to the database inside it, also one behind a view or a macro.
+///
+/// One transaction per statement, not one for all: DuckDB pins the clock to
+/// the transaction, and the probes must see it move.
+async fn read_only<T>(
+    adapter: &dyn WarehouseAdapter,
+    statement: impl Future<Output = rocky_core::traits::AdapterResult<T>>,
+) -> std::result::Result<T, String> {
+    adapter
+        .execute_statement("BEGIN TRANSACTION READ ONLY")
+        .await
+        .map_err(|e| format!("opening a read-only transaction failed: {e}"))?;
+    let result = statement.await;
+    let ended = adapter.execute_statement("ROLLBACK").await;
+    // The error of the statement says more than one of the rollback.
+    let value = result.map_err(|e| e.to_string())?;
+    ended.map_err(|e| format!("ending the read-only transaction failed: {e}"))?;
+    Ok(value)
+}
+
 /// The output columns of one side. This binds the SQL and does not run it.
 async fn output_schema(
     adapter: &dyn WarehouseAdapter,
     side: Side<'_>,
 ) -> std::result::Result<Vec<IntentColumn>, String> {
-    let columns = adapter
-        .describe_query(side.sql)
+    let columns = read_only(adapter, adapter.describe_query(side.sql))
         .await
         .map_err(|e| format!("the {} build failed: {e}", side.label))?;
     if columns.is_empty() {
@@ -926,10 +946,7 @@ async fn single_row(
     adapter: &dyn WarehouseAdapter,
     sql: &str,
 ) -> std::result::Result<Vec<serde_json::Value>, String> {
-    let result = adapter
-        .execute_query(sql)
-        .await
-        .map_err(|e| e.to_string())?;
+    let result = read_only(adapter, adapter.execute_query(sql)).await?;
     result
         .rows
         .into_iter()
@@ -1411,21 +1428,29 @@ mod tests {
             .execute_query("SELECT message FROM duckdb_logs() WHERE type = 'QueryLog'")
             .await
             .expect("read the log");
-        let statements: Vec<&str> = log
+        let mut statements: Vec<&str> = log
             .rows
             .iter()
             .filter_map(|r| r[0].as_str())
             .filter(|q| !q.contains("enable_logging") && !q.contains("duckdb_logs"))
             .collect();
-        // Two schema reads, six probes and one compare, for the first model.
+        // DuckDB logs one `DESCRIBE` twice.
+        statements.dedup();
+        // For the first model: two schema reads, six probes and one compare.
         assert!(statements.len() >= 9, "{statements:#?}");
         assert!(statements.iter().any(|q| q.contains("UNION ALL")));
-        for q in statements {
+        // Each statement is a read, alone in a read-only transaction.
+        assert_eq!(statements.len() % 3, 0, "{statements:#?}");
+        for chunk in statements.chunks(3) {
+            let [begin, q, end] = chunk else {
+                unreachable!("chunks of three");
+            };
+            assert_eq!((*begin, *end), ("BEGIN TRANSACTION READ ONLY", "ROLLBACK"));
             assert!(
                 q.starts_with("SELECT ") || q.starts_with("DESCRIBE SELECT "),
                 "not a read: {q}"
             );
-            for word in ["CREATE", "BEGIN", "ROLLBACK", "DROP"] {
+            for word in ["CREATE", "DROP"] {
                 assert!(!q.to_uppercase().contains(word), "{word} in {q}");
             }
         }
@@ -1684,8 +1709,7 @@ mod tests {
         count_at(&r.rows[0], 0).expect("count")
     }
 
-    /// DuckDB refuses a write below the top level. A rollback undid it
-    /// before; nothing would now.
+    /// DuckDB refuses a write below the top level.
     #[tokio::test]
     async fn sql_that_writes_is_refused_and_writes_nothing() {
         for write in [
@@ -1698,6 +1722,40 @@ mod tests {
                 let v = check_one(&adapter, "duckdb", candidate(base, head)).await;
                 assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
                 assert_eq!(rows_in_t(&adapter).await, 3, "{write}");
+            }
+        }
+    }
+
+    /// The static scan reads the model SQL only, and DuckDB's parser accepts
+    /// it. Mutation that must turn this red: a plain `BEGIN TRANSACTION`.
+    #[tokio::test]
+    async fn a_sequence_behind_a_view_or_a_macro_does_not_move() {
+        for model in [
+            "SELECT id FROM keyed WHERE k > 0",
+            "SELECT id, next_key() AS k FROM t",
+        ] {
+            for (base, head) in [("SELECT id FROM t", model), (model, "SELECT id FROM t")] {
+                let adapter = seeded().await;
+                for setup in [
+                    "CREATE SEQUENCE sq",
+                    "CREATE VIEW keyed AS SELECT id, nextval('sq') AS k FROM t",
+                    "CREATE MACRO next_key() AS nextval('sq')",
+                ] {
+                    adapter.execute_statement(setup).await.expect(setup);
+                }
+                let v = check_one(&adapter, "duckdb", candidate(base, head)).await;
+                assert_eq!(v.verdict, IntentVerdict::Unverified, "{model}: {v:?}");
+                assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
+                assert!(
+                    v.detail.as_deref().is_some_and(|d| d.contains("read-only")),
+                    "{v:?}"
+                );
+                // The next value is the first one, so nothing took a value.
+                let next = adapter
+                    .execute_query("SELECT nextval('sq')")
+                    .await
+                    .expect("no transaction is left open");
+                assert_eq!(count_at(&next.rows[0], 0), Ok(1), "{model}");
             }
         }
     }

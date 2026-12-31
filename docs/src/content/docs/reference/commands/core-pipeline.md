@@ -272,7 +272,7 @@ A plan that covers transformation models carries a `cost_preview` object: what a
                                   3. compare both sides in one statement
 ```
 
-The check sends only read statements. It creates no table and opens no transaction. One side effect is possible: a view or macro that calls `nextval()` still advances its sequence. A probe runs the SQL of one side again. It catches SQL that gives different rows on each run. Step 3 runs both sides in one statement, so both read the same input data. It does not run when the schemas differ.
+The check only reads. It creates no table, and each statement runs in its own read-only transaction. So a model that reads a view or macro that calls `nextval()` is `unverified` with `build_failed`, and the sequence does not move. A probe runs the SQL of one side again. It catches SQL that gives different rows on each run. Step 3 runs both sides in one statement, so both read the same input data. It does not run when the schemas differ.
 
 The check passes when the schema is the same and the two outputs hold the same rows. The schema is the column names, types and order. Rows are compared as multisets (a duplicate row counts). Equality is exact, with no tolerance for floats. As in DuckDB, `0.0` equals `-0.0`, and `NaN` equals `NaN`.
 
