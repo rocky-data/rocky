@@ -5811,6 +5811,7 @@ async fn history_reports_runs_and_model_executions() {
     assert_eq!(model_hist["model"], serde_json::json!("orders"));
     let execs = model_hist["executions"].as_array().unwrap();
     assert_eq!(execs.len(), 1);
+    assert_eq!(execs[0]["status"], serde_json::json!("success"));
     assert_eq!(execs[0]["rows_affected"], serde_json::json!(42));
     assert_eq!(execs[0]["sql_hash"], serde_json::json!("abc123def456"));
 
