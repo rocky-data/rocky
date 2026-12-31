@@ -16,7 +16,9 @@
 //! cannot read a name or a column that the check adds ([`output_of`]).
 //! No rollback can undo a write, so the schema read comes first: the
 //! warehouse's own parser refuses text that is not one complete query
-//! ([`WarehouseAdapter::describe_query`]).
+//! ([`WarehouseAdapter::describe_query`]). One side effect is left: a view
+//! or macro that calls `nextval()` advances its sequence. DuckDB does not
+//! undo that in a rollback either.
 //!
 //! The predicate for `refactor`: the same schema (column names, types and
 //! order), and equal multisets of rows. Equality is exact (RV2-D4).
@@ -1603,6 +1605,51 @@ mod tests {
         }
     }
 
+    /// The schema read already refuses such SQL, so this runs the probe and
+    /// the compare without it. Mutation that must turn this red: a second
+    /// item in the `FROM` clause of `output_of` that holds a helper name.
+    #[tokio::test]
+    async fn the_probe_and_the_compare_lend_no_column_to_the_model() {
+        let adapter = seeded().await;
+        let good = Side {
+            label: "base",
+            sql: "SELECT id FROM t",
+        };
+        for name in HELPER_NAMES {
+            let sql = format!("SELECT {name} FROM t");
+            let bad = Side {
+                label: "head",
+                sql: &sql,
+            };
+            for e in [
+                fingerprint(&adapter, bad, 1).await.expect_err(name),
+                compare(&adapter, good, bad, 1).await.expect_err(name),
+                compare(&adapter, bad, good, 1).await.expect_err(name),
+            ] {
+                assert!(e.contains(&format!("column \"{name}\" not found")), "{e}");
+            }
+        }
+        fingerprint(&adapter, good, 1).await.expect("probe");
+        compare(&adapter, good, good, 1).await.expect("compare");
+    }
+
+    #[tokio::test]
+    async fn the_probes_name_the_side_that_is_not_fixed() {
+        let sample = "SELECT x FROM range(100000) AS r(x) USING SAMPLE 10 ROWS";
+        let fixed = "SELECT x FROM range(10) AS r(x)";
+        let adapter = seeded().await;
+        for (base, head, side) in [(sample, fixed, "base"), (fixed, sample, "head")] {
+            let v = check_one(&adapter, "duckdb", candidate(base, head)).await;
+            assert_eq!(v.reason, Some(IntentCheckReason::Nondeterministic), "{v:?}");
+            assert!(
+                v.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains(&format!("two builds of the {side} SQL"))),
+                "{v:?}"
+            );
+        }
+    }
+
     /// Each text hides its `;` or `)` from Rocky's own scan and its parser.
     /// Inside the brackets of the check it would run a `DROP`, and no
     /// rollback would undo it. DuckDB's parser must refuse it.
@@ -1675,7 +1722,8 @@ mod tests {
     }
 
     /// DuckDB must create a type to run a `PIVOT` with no value list, so the
-    /// check cannot run it read-only. With the list, it can.
+    /// check cannot run it read-only. With the list, it can. Rocky's parser
+    /// refuses such a model before the check, so this is a second guard.
     #[tokio::test]
     async fn a_pivot_needs_its_value_list() {
         let adapter = seeded().await;

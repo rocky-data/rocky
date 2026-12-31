@@ -443,7 +443,7 @@ export interface PlanFirstRunFill {
 /**
  * Result of `rocky plan --intent <intent>`. **Experimental. Report-only.**
  *
- * Rocky runs the SQL of each changed model at `base_ref` and from the working tree, in one read-only statement, and compares the two outputs exactly. It creates no table. See [`INTENT_CHECK_CAVEAT`] for what a `match` does and does not mean.
+ * Rocky runs the SQL of each changed model at `base_ref` and from the working tree, with read-only statements, and compares the two outputs exactly. It creates no table. See [`INTENT_CHECK_CAVEAT`] for what a `match` does and does not mean.
  */
 export interface IntentCheckOutput {
   /**

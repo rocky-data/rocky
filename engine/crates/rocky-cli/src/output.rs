@@ -2848,7 +2848,7 @@ pub struct IntentCheckSummary {
 /// Result of `rocky plan --intent <intent>`. **Experimental. Report-only.**
 ///
 /// Rocky runs the SQL of each changed model at `base_ref` and from the
-/// working tree, in one read-only statement, and compares the two outputs
+/// working tree, with read-only statements, and compares the two outputs
 /// exactly. It creates no table. See [`INTENT_CHECK_CAVEAT`] for what a `match`
 /// does and does not mean.
 #[derive(Debug, Clone, Serialize, JsonSchema)]

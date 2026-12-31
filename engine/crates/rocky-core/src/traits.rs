@@ -737,7 +737,9 @@ pub trait WarehouseAdapter: Send + Sync {
     ///
     /// An implementation must return an error, and run nothing, when `sql` is
     /// not one complete read-only query by the warehouse's own parser. A
-    /// caller may then embed `sql` as a subquery.
+    /// caller may then embed `sql` as a subquery. A query can still call a
+    /// function that changes state, such as `nextval()` behind a view, and
+    /// this method does not have to detect that.
     ///
     /// The default returns an error. Only `rocky-duckdb` implements this.
     async fn describe_query(&self, _sql: &str) -> AdapterResult<Vec<ColumnInfo>> {

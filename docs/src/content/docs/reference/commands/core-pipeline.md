@@ -272,7 +272,7 @@ A plan that covers transformation models carries a `cost_preview` object: what a
                                   3. compare both sides in one statement
 ```
 
-The check only reads. It creates no table and opens no transaction. A probe runs the SQL of one side again. It catches SQL that gives different rows on each run. Step 3 runs both sides in one statement, so both read the same input data. It does not run when the schemas differ.
+The check sends only read statements. It creates no table and opens no transaction. One side effect is possible: a view or macro that calls `nextval()` still advances its sequence. A probe runs the SQL of one side again. It catches SQL that gives different rows on each run. Step 3 runs both sides in one statement, so both read the same input data. It does not run when the schemas differ.
 
 The check passes when the schema is the same and the two outputs hold the same rows. The schema is the column names, types and order. Rows are compared as multisets (a duplicate row counts). Equality is exact, with no tolerance for floats. As in DuckDB, `0.0` equals `-0.0`, and `NaN` equals `NaN`.
 
@@ -287,7 +287,7 @@ The check passes when the schema is the same and the two outputs hold the same r
 | `unverified` | `base_unavailable` | Rocky could not read or compile the models at `--base`. |
 | `unverified` | `adapter_unsupported` | The target is not DuckDB. Rocky runs no query. |
 | `unverified` | `unsupported_strategy` | The model is `incremental`, `time_interval`, `microbatch` or `ephemeral`. |
-| `unverified` | `build_failed` | A build or a compare query failed, or the SQL is not one read-only query. A `PIVOT` with no `IN` list also gives this, because DuckDB creates a type to run it. `detail` has the reason. |
+| `unverified` | `build_failed` | A build or a compare query failed, or the SQL is not one read-only query. `detail` has the reason. |
 
 Limits of a `match`:
 
