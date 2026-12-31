@@ -2847,9 +2847,9 @@ pub struct IntentCheckSummary {
 
 /// Result of `rocky plan --intent <intent>`. **Experimental. Report-only.**
 ///
-/// Rocky builds each changed model twice, once from the SQL at `base_ref`
-/// and once from the working tree, in one DuckDB transaction, and compares
-/// the two outputs exactly. See [`INTENT_CHECK_CAVEAT`] for what a `match`
+/// Rocky runs the SQL of each changed model at `base_ref` and from the
+/// working tree, with read-only statements, and compares the two outputs
+/// exactly. It creates no table. See [`INTENT_CHECK_CAVEAT`] for what a `match`
 /// does and does not mean.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct IntentCheckOutput {

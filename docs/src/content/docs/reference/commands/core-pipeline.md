@@ -266,13 +266,15 @@ A plan that covers transformation models carries a `cost_preview` object: what a
 **Experimental.** `--intent refactor` says that a change keeps the output of every changed model. Rocky checks that claim on the data and reports one verdict per model. A changed model is one whose compiled form differs between `--base` and the working tree.
 
 ```
-  --base ref ──► base SQL ──┐      one DuckDB transaction per model
-                            ├──►  build base 6 times, head 2 times
-  working tree ► head SQL ──┘     compare schema, then rows
-                                  roll back: nothing is kept
+  --base ref ──► base SQL ──┐     read-only statements, per model
+                            ├──►  1. read the schema of each side
+  working tree ► head SQL ──┘     2. probe: base 5 times, head 1 time
+                                  3. compare both sides in one statement
 ```
 
-The check passes when the schema is the same and the two outputs hold the same rows. The schema is the column names, types and order. Rows are compared as multisets (a duplicate row counts). Equality is exact, with no tolerance for floats.
+The check only reads. It creates no table, and each statement runs in its own read-only transaction. So a model that reads a view or macro that calls `nextval()` is `unverified` with `build_failed`, and the sequence does not move. A probe runs the SQL of one side again. It catches SQL that gives different rows on each run. Step 3 runs both sides in one statement, so both read the same input data. It does not run when the schemas differ.
+
+The check passes when the schema is the same and the two outputs hold the same rows. The schema is the column names, types and order. Rows are compared as multisets (a duplicate row counts). Equality is exact, with no tolerance for floats. As in DuckDB, `0.0` equals `-0.0`, and `NaN` equals `NaN`.
 
 | Verdict | Reason | Meaning |
 |---|---|---|
@@ -280,12 +282,12 @@ The check passes when the schema is the same and the two outputs hold the same r
 | `mismatch` | `schema_differs` | A column name, type or position changed. Both schemas are in the output. |
 | `mismatch` | `rows_differ` | The rows differ. The output gives the row counts and the rows only on each side. |
 | `mismatch` | `model_removed` | The model exists at `--base` and not in the working tree. A renamed model shows its old name here and its new name as `no_base`. |
-| `unverified` | `nondeterministic` | The SQL reads the clock, a random value, a UUID, a sequence, the session or the environment. Or it has a `LIMIT` with no `ORDER BY`. Or two builds of the same SQL differ. |
+| `unverified` | `nondeterministic` | The SQL reads the clock, a random value, a UUID, a sequence, the session or the environment. Or it has a `LIMIT` with no `ORDER BY`. Or two builds of the same SQL differ, for example because a view that the model reads calls `now()`. |
 | `unverified` | `no_base` | The model is new. |
 | `unverified` | `base_unavailable` | Rocky could not read or compile the models at `--base`. |
 | `unverified` | `adapter_unsupported` | The target is not DuckDB. Rocky runs no query. |
 | `unverified` | `unsupported_strategy` | The model is `incremental`, `time_interval`, `microbatch` or `ephemeral`. |
-| `unverified` | `build_failed` | A build or a compare query failed, or the SQL holds more than one statement. `detail` has the reason. |
+| `unverified` | `build_failed` | A build or a compare query failed, or the SQL is not one read-only query. `detail` has the reason. |
 
 Limits of a `match`:
 
