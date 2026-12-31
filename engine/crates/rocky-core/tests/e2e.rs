@@ -1870,7 +1870,7 @@ fn test_grace_period_column_drop_lifecycle() {
     let dialect = TestDialect;
     let drop_stmts = generate_drop_column_sql(&table, &result.expired, &dialect).unwrap();
     assert_eq!(drop_stmts.len(), 1);
-    assert!(drop_stmts[0].contains("DROP COLUMN old_status"));
+    assert!(drop_stmts[0].contains("DROP COLUMN \"old_status\""));
 
     // Clean up state.
     let removed = store.delete_grace_period(table_key, "old_status").unwrap();
