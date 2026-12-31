@@ -282,12 +282,12 @@ The check passes when the schema is the same and the two outputs hold the same r
 | `mismatch` | `schema_differs` | A column name, type or position changed. Both schemas are in the output. |
 | `mismatch` | `rows_differ` | The rows differ. The output gives the row counts and the rows only on each side. |
 | `mismatch` | `model_removed` | The model exists at `--base` and not in the working tree. A renamed model shows its old name here and its new name as `no_base`. |
-| `unverified` | `nondeterministic` | The SQL reads the clock, a random value, a UUID, a sequence, the session or the environment. Or it has a `LIMIT` with no `ORDER BY`. Or two builds of the same SQL differ. |
+| `unverified` | `nondeterministic` | The SQL reads the clock, a random value, a UUID, a sequence, the session or the environment. Or it has a `LIMIT` with no `ORDER BY`. Or two builds of the same SQL differ, for example because a view that the model reads calls `now()`. |
 | `unverified` | `no_base` | The model is new. |
 | `unverified` | `base_unavailable` | Rocky could not read or compile the models at `--base`. |
 | `unverified` | `adapter_unsupported` | The target is not DuckDB. Rocky runs no query. |
 | `unverified` | `unsupported_strategy` | The model is `incremental`, `time_interval`, `microbatch` or `ephemeral`. |
-| `unverified` | `build_failed` | A build or a compare query failed, or the SQL holds more than one statement. `detail` has the reason. |
+| `unverified` | `build_failed` | A build or a compare query failed, or the SQL is not one read-only query. A `PIVOT` with no `IN` list also gives this, because DuckDB creates a type to run it. `detail` has the reason. |
 
 Limits of a `match`:
 

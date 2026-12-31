@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **plan:** `rocky plan --intent refactor` now only reads (#3365). Before, it built temporary tables inside a DuckDB transaction and rolled it back. Now it runs each model's SQL as a subquery and compares both sides in one statement. Verdicts, reasons and the JSON shape are the same. A model whose SQL writes data, such as a `WITH` clause that holds an `INSERT`, is now `unverified` with `build_failed`. The check still runs on DuckDB only.
+- **plan:** `rocky plan --intent refactor` now only reads (#3365). Before, it built temporary tables inside a DuckDB transaction and rolled it back. Now it runs each model's SQL as a subquery and compares both sides in one statement. The reasons and the JSON shape are the same. Some models that got a verdict before are now `unverified`. With `build_failed`: SQL that writes data, such as a `WITH` clause that holds an `INSERT`, and a `PIVOT` with no `IN` list, because DuckDB creates a type to run it. With `nondeterministic`: a model that reads a clock such as `now()` through a view or a macro. The transaction gave every build the same time; now each build reads the clock. The check still runs on DuckDB only.
 
 ### Fixed
 

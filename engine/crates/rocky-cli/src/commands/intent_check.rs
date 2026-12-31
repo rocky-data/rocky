@@ -14,6 +14,9 @@
 //! The check creates no table and opens no transaction. The model SQL runs
 //! only as a subquery, and it is the only item of its `FROM` clause. So it
 //! cannot read a name or a column that the check adds ([`output_of`]).
+//! No rollback can undo a write, so the schema read comes first: the
+//! warehouse's own parser refuses text that is not one complete query
+//! ([`WarehouseAdapter::describe_query`]).
 //!
 //! The predicate for `refactor`: the same schema (column names, types and
 //! order), and equal multisets of rows. Equality is exact (RV2-D4).
@@ -261,10 +264,7 @@ pub(crate) async fn check_candidates(
         let verdict = match static_verdict(&candidate, adapter_type, base_error) {
             Decision::Decided(verdict) => verdict,
             Decision::Build { base_sql, head_sql } => {
-                let parse_dialect =
-                    rocky_compiler::operand_check::OperandDialect::parse_dialect_of(adapter_type);
-                let mut v =
-                    probe_model(adapter, parse_dialect, &candidate.name, base_sql, head_sql).await;
+                let mut v = probe_model(adapter, &candidate.name, base_sql, head_sql).await;
                 v.upstream_changed = candidate.upstream_changed.clone();
                 if v.verdict == IntentVerdict::Match {
                     v.detail = match_note(&candidate, &v);
@@ -626,35 +626,6 @@ fn has_statement_separator(sql: &str, dialect: rocky_sql::dialect::ParseDialect)
     if rocky_sql::parser::parse_sql_with(sql, dialect).is_ok_and(|stmts| stmts.len() > 1) {
         return true;
     }
-    any_code_char(sql, |c| c == ';')
-}
-
-/// `true` when `sql` closes a bracket that it never opened. Such SQL is not
-/// a statement by itself, but it could end the subquery the check puts it
-/// in and read the names around it.
-fn closes_unopened_bracket(sql: &str, dialect: rocky_sql::dialect::ParseDialect) -> bool {
-    // SQL that parses alone is balanced. The scan covers the rest.
-    if rocky_sql::parser::parse_sql_with(sql, dialect).is_ok() {
-        return false;
-    }
-    let mut open = 0u32;
-    any_code_char(sql, |c| match c {
-        '(' => {
-            open += 1;
-            false
-        }
-        ')' if open == 0 => true,
-        ')' => {
-            open -= 1;
-            false
-        }
-        _ => false,
-    })
-}
-
-/// `true` when `hit` returns `true` for a character of `sql` outside string
-/// literals, quoted identifiers and comments.
-fn any_code_char(sql: &str, mut hit: impl FnMut(char) -> bool) -> bool {
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -703,7 +674,7 @@ fn any_code_char(sql: &str, mut hit: impl FnMut(char) -> bool) -> bool {
                 }
                 _ => i += 1,
             }
-        } else if hit(c) {
+        } else if c == ';' {
             return true;
         } else {
             i += 1;
@@ -715,7 +686,6 @@ fn any_code_char(sql: &str, mut hit: impl FnMut(char) -> bool) -> bool {
 /// Read both sides of a model and compare them.
 async fn probe_model(
     adapter: &dyn WarehouseAdapter,
-    parse_dialect: rocky_sql::dialect::ParseDialect,
     name: &str,
     base_sql: &str,
     head_sql: &str,
@@ -728,7 +698,7 @@ async fn probe_model(
         label: "head",
         sql: subquery_body(head_sql),
     };
-    compare_sides(adapter, parse_dialect, name, base, head)
+    compare_sides(adapter, name, base, head)
         .await
         .unwrap_or_else(|detail| {
             empty_verdict(
@@ -753,19 +723,12 @@ struct Side<'a> {
 /// reported.
 async fn compare_sides(
     adapter: &dyn WarehouseAdapter,
-    parse_dialect: rocky_sql::dialect::ParseDialect,
     name: &str,
     base: Side<'_>,
     head: Side<'_>,
 ) -> std::result::Result<ModelIntentVerdict, String> {
-    for side in [base, head] {
-        if closes_unopened_bracket(side.sql, parse_dialect) {
-            return Err(format!(
-                "the {} SQL closes a bracket that it does not open",
-                side.label
-            ));
-        }
-    }
+    // `describe_query` also proves that each side is one complete query. No
+    // statement below may run before both have passed.
     let schema_base = output_schema(adapter, base).await?;
     let schema_head = output_schema(adapter, head).await?;
 
@@ -1503,11 +1466,6 @@ mod tests {
                 "SELECT id FROM t WHERE false",
                 "SELECT id FROM t WHERE false",
             ),
-            // SQL that DuckDB rewrites into two statements.
-            (
-                "PIVOT t ON label USING sum(id)::BIGINT GROUP BY amount",
-                "PIVOT t ON label USING -max(id)::BIGINT GROUP BY amount",
-            ),
             // Text that DuckDB compares without case.
             (
                 "SELECT 'A' COLLATE NOCASE AS x",
@@ -1645,30 +1603,88 @@ mod tests {
         }
     }
 
-    /// The SQL below is not a statement. Inside the brackets of the check it
-    /// would read as two joined subqueries.
+    /// Each text hides its `;` or `)` from Rocky's own scan and its parser.
+    /// Inside the brackets of the check it would run a `DROP`, and no
+    /// rollback would undo it. DuckDB's parser must refuse it.
     #[tokio::test]
-    async fn sql_that_closes_the_subquery_is_refused() {
+    async fn text_that_is_not_one_query_never_runs() {
+        let hidden = [
+            // Nested comments.
+            "SELECT 1 AS x /* /* */ ' */ ); DROP TABLE t; SELECT * FROM (SELECT 1 --'",
+            // An escaped quote.
+            r"SELECT E'\'' AS x); DROP TABLE t; SELECT * FROM (SELECT 'a' ",
+            // A dollar-quote tag that is not ASCII.
+            "SELECT $é$ ' $é$ AS x); DROP TABLE t; SELECT * FROM (SELECT 1 --'",
+            // No second statement: it joins a subquery of the check.
+            "SELECT 1 AS x) AS z(rocky_ic_c0) NATURAL JOIN (SELECT 1 AS rocky_ic_c0",
+        ];
+        for sql in hidden {
+            for (base, head) in [("SELECT id FROM t", sql), (sql, "SELECT id FROM t")] {
+                let adapter = seeded().await;
+                let v = check_one(&adapter, "duckdb", candidate(base, head)).await;
+                assert_eq!(v.verdict, IntentVerdict::Unverified, "{sql}: {v:?}");
+                assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{sql}");
+                assert_eq!(rows_in_t(&adapter).await, 3, "{sql}");
+            }
+        }
+    }
+
+    async fn rows_in_t(adapter: &DuckDbWarehouseAdapter) -> u64 {
+        let r = adapter
+            .execute_query("SELECT count(*) FROM t")
+            .await
+            .expect("the table must survive");
+        count_at(&r.rows[0], 0).expect("count")
+    }
+
+    /// DuckDB refuses a write below the top level. A rollback undid it
+    /// before; nothing would now.
+    #[tokio::test]
+    async fn sql_that_writes_is_refused_and_writes_nothing() {
+        for write in [
+            "WITH x AS (INSERT INTO t VALUES (9, 'z', 1) RETURNING *) SELECT id FROM x",
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT id FROM x",
+            "INSERT INTO t VALUES (9, 'z', 1) RETURNING id",
+        ] {
+            for (base, head) in [("SELECT id FROM t", write), (write, "SELECT id FROM t")] {
+                let adapter = seeded().await;
+                let v = check_one(&adapter, "duckdb", candidate(base, head)).await;
+                assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
+                assert_eq!(rows_in_t(&adapter).await, 3, "{write}");
+            }
+        }
+    }
+
+    /// The static scan reads the model SQL only. The probes run as separate
+    /// statements, so a clock behind a view moves between them.
+    #[tokio::test]
+    async fn a_clock_behind_a_view_is_caught_by_the_probes() {
         let adapter = seeded().await;
-        let sql = "SELECT 1 AS x) AS z(rocky_ic_c0) NATURAL JOIN (SELECT 1 AS rocky_ic_c0";
+        adapter
+            .execute_statement("CREATE VIEW v AS SELECT id, now() AS loaded_at FROM t")
+            .await
+            .expect("view");
+        let v = check_one(
+            &adapter,
+            "duckdb",
+            candidate("SELECT * FROM v", "SELECT w.* FROM v AS w"),
+        )
+        .await;
+        assert_eq!(v.verdict, IntentVerdict::Unverified, "{v:?}");
+        assert_eq!(v.reason, Some(IntentCheckReason::Nondeterministic));
+    }
+
+    /// DuckDB must create a type to run a `PIVOT` with no value list, so the
+    /// check cannot run it read-only. With the list, it can.
+    #[tokio::test]
+    async fn a_pivot_needs_its_value_list() {
+        let adapter = seeded().await;
+        let sql = "PIVOT t ON label USING sum(id) GROUP BY amount";
         let v = check_one(&adapter, "duckdb", candidate(sql, sql)).await;
         assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
-        assert!(
-            v.detail
-                .as_deref()
-                .is_some_and(|d| d.contains("closes a bracket")),
-            "{v:?}"
-        );
-        for sql in [
-            "SELECT ')' AS a",
-            "SELECT (1) AS a -- )",
-            "FROM t SELECT (id)",
-        ] {
-            assert!(
-                !closes_unopened_bracket(sql, rocky_sql::dialect::ParseDialect::UNTARGETED),
-                "{sql}"
-            );
-        }
+        let sql = "PIVOT t ON label IN ('a', 'b') USING sum(id) GROUP BY amount";
+        let v = check_one(&adapter, "duckdb", candidate(sql, sql)).await;
+        assert_eq!(v.verdict, IntentVerdict::Match, "{v:?}");
     }
 
     /// DuckDB, except that a query holding `fail_on` fails.

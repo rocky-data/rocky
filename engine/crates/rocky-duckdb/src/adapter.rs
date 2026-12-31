@@ -778,14 +778,22 @@ impl WarehouseAdapter for DuckDbWarehouseAdapter {
         .map_err(|e| join_error(&e))?
     }
 
-    /// `DESCRIBE SELECT * FROM (<sql>)` binds the query and does not run it.
+    /// `DESCRIBE SELECT * FROM query('<sql>')` binds the query and does not
+    /// run it.
+    ///
+    /// `query()` takes the text as a string literal and refuses it unless
+    /// DuckDB's own parser reads one complete `SELECT`. In plain brackets,
+    /// text such as `SELECT 1); DROP TABLE t; SELECT (2` would end the
+    /// subquery, and the driver runs every statement before the last one.
     ///
     /// The `SELECT *` matters: it renames a repeated column as `CREATE TABLE
     /// AS` does (`id`, `id_1`). A bare `DESCRIBE <sql>` returns `id` twice.
     async fn describe_query(&self, sql: &str) -> AdapterResult<Vec<ColumnInfo>> {
-        // The newlines end a trailing `--` comment in `sql`.
         let result = self
-            .execute_query(&format!("DESCRIBE SELECT * FROM (\n{sql}\n)"))
+            .execute_query(&format!(
+                "DESCRIBE SELECT * FROM query({})",
+                crate::sql_literal(sql)
+            ))
             .await?;
         result
             .rows
@@ -1621,6 +1629,18 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Text that is not one complete query is refused and never runs.
+        for sql in [
+            "SELECT 1); DROP TABLE built_0; SELECT (2",
+            "SELECT 1; DROP TABLE built_0",
+            "DROP TABLE built_0",
+        ] {
+            assert!(adapter.describe_query(sql).await.is_err(), "{sql}");
+        }
+        adapter
+            .execute_query("SELECT count(*) FROM built_0")
+            .await
+            .expect("the table must survive");
     }
 
     /// Conformance test for the default `clone_table_for_branch` impl.
