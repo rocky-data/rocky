@@ -1222,7 +1222,7 @@ mod tests {
                 .diagnostics
                 .iter()
                 .filter(|d| &*d.code == "E031")
-                .map(|d| d.message.as_str())
+                .map(|d| &*d.message)
                 .collect();
             assert_eq!(out.has_errors, fires, "{:?}", out.diagnostics);
             assert_eq!(e031.len(), usize::from(fires), "{:?}", out.diagnostics);
