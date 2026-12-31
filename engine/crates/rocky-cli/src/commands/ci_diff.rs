@@ -1359,7 +1359,7 @@ fn compile_models_at_ref_reading<T>(
     })
 }
 
-/// Check that `base_ref` names a commit. A typo in `--base-ref` must not read
+/// Check that `base_ref` names a commit. A typo in the ref must not read
 /// as "the base has no models".
 fn verify_commit_ref(base_ref: &str, repo_dir: Option<&Path>) -> Result<(), BaseCompileError> {
     let bad_ref = || BaseCompileError::BadRef {
