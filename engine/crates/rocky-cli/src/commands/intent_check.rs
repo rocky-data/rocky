@@ -763,10 +763,17 @@ async fn compare_sides(
                 name,
                 IntentVerdict::Unverified,
                 Some(IntentCheckReason::Nondeterministic),
-                Some(format!(
-                    "two builds of the {} SQL differ ({} and {} rows)",
-                    side.label, built.rows, probe.rows
-                )),
+                Some(if built.rows == probe.rows {
+                    format!(
+                        "two builds of the {} SQL differ (both have {} rows, but the values differ)",
+                        side.label, built.rows
+                    )
+                } else {
+                    format!(
+                        "two builds of the {} SQL differ ({} and {} rows)",
+                        side.label, built.rows, probe.rows
+                    )
+                }),
             ));
         }
     }
@@ -1408,51 +1415,67 @@ mod tests {
     /// DuckDB's own query log holds every statement it ran.
     #[tokio::test]
     async fn the_check_sends_only_reads() {
-        let adapter = seeded().await;
-        adapter
-            .execute_statement("CALL enable_logging('QueryLog')")
-            .await
-            .expect("log");
-        for (base, head) in [
-            ("SELECT id FROM t", "SELECT t.id FROM t"),
-            ("SELECT id FROM t", "SELECT id FROM t WHERE id > 1"),
-            ("SELECT id FROM t", "SELECT id, label FROM t"),
+        // (base, head, compares). The head probe of the last model fails.
+        for (base, head, compares) in [
+            ("SELECT id FROM t", "SELECT t.id FROM t", 1),
+            ("SELECT id FROM t", "SELECT id FROM t WHERE id > 1", 1),
+            ("SELECT id FROM t", "SELECT id, label FROM t", 0),
             (
                 "SELECT id FROM t",
                 "SELECT CAST('x' AS INTEGER) AS id FROM t",
+                0,
             ),
         ] {
+            let adapter = seeded().await;
+            adapter
+                .execute_statement("CALL enable_logging('QueryLog')")
+                .await
+                .expect("log");
             check_one(&adapter, "duckdb", candidate(base, head)).await;
-        }
-        let log = adapter
-            .execute_query("SELECT message FROM duckdb_logs() WHERE type = 'QueryLog'")
-            .await
-            .expect("read the log");
-        let mut statements: Vec<&str> = log
-            .rows
-            .iter()
-            .filter_map(|r| r[0].as_str())
-            .filter(|q| !q.contains("enable_logging") && !q.contains("duckdb_logs"))
-            .collect();
-        // DuckDB logs one `DESCRIBE` twice.
-        statements.dedup();
-        // For the first model: two schema reads, six probes and one compare.
-        assert!(statements.len() >= 9, "{statements:#?}");
-        assert!(statements.iter().any(|q| q.contains("UNION ALL")));
-        // Each statement is a read, alone in a read-only transaction.
-        assert_eq!(statements.len() % 3, 0, "{statements:#?}");
-        for chunk in statements.chunks(3) {
-            let [begin, q, end] = chunk else {
-                unreachable!("chunks of three");
-            };
-            assert_eq!((*begin, *end), ("BEGIN TRANSACTION READ ONLY", "ROLLBACK"));
-            assert!(
-                q.starts_with("SELECT ") || q.starts_with("DESCRIBE SELECT "),
-                "not a read: {q}"
-            );
-            for word in ["CREATE", "DROP"] {
-                assert!(!q.to_uppercase().contains(word), "{word} in {q}");
+            let log = adapter
+                .execute_query("SELECT message FROM duckdb_logs() WHERE type = 'QueryLog'")
+                .await
+                .expect("read the log");
+            let mut statements: Vec<&str> = log
+                .rows
+                .iter()
+                .filter_map(|r| r[0].as_str())
+                .filter(|q| !q.contains("enable_logging") && !q.contains("duckdb_logs"))
+                .collect();
+            // DuckDB logs one `DESCRIBE` twice.
+            statements.dedup();
+
+            // Each statement is a read, alone in a read-only transaction.
+            assert_eq!(statements.len() % 3, 0, "{statements:#?}");
+            let mut reads = Vec::new();
+            for chunk in statements.chunks(3) {
+                let [begin, q, end] = chunk else {
+                    unreachable!("chunks of three");
+                };
+                assert_eq!((*begin, *end), ("BEGIN TRANSACTION READ ONLY", "ROLLBACK"));
+                for word in ["CREATE", "DROP"] {
+                    assert!(!q.to_uppercase().contains(word), "{word} in {q}");
+                }
+                reads.push(*q);
             }
+            let count = |hit: &dyn Fn(&str) -> bool| reads.iter().filter(|q| hit(q)).count();
+            let body = |sql: &str| format!("(\n{sql}\n)");
+            let probe = |q: &str, sql: &str| {
+                q.starts_with("SELECT ") && !q.contains("UNION ALL") && q.contains(&body(sql))
+            };
+            assert_eq!(count(&|q| q.starts_with("DESCRIBE SELECT ")), 2, "{head}");
+            assert_eq!(count(&|q| probe(q, base)), PROBES as usize, "{head}");
+            assert_eq!(count(&|q| probe(q, head)), 1, "{head}");
+            assert_eq!(
+                count(&|q| q.starts_with("SELECT ") && q.contains("UNION ALL")),
+                compares,
+                "{head}"
+            );
+            assert_eq!(
+                reads.len(),
+                2 + PROBES as usize + 1 + compares,
+                "{reads:#?}"
+            );
         }
     }
 
@@ -1777,6 +1800,12 @@ mod tests {
         .await;
         assert_eq!(v.verdict, IntentVerdict::Unverified, "{v:?}");
         assert_eq!(v.reason, Some(IntentCheckReason::Nondeterministic));
+        assert!(
+            v.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("both have 3 rows, but the values differ")),
+            "{v:?}"
+        );
     }
 
     /// DuckDB must create a type to run a `PIVOT` with no value list, so the
