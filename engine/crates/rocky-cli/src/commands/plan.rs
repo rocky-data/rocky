@@ -115,8 +115,8 @@ impl PlanRunOptions {
 /// ## Intent check (experimental, report-only)
 ///
 /// When `run_options.intent` is set (`--intent refactor`), `rocky plan`
-/// builds each changed model from `base_ref` and from the working tree in
-/// one DuckDB transaction and compares the outputs (see
+/// runs each changed model's SQL from `base_ref` and from the working tree
+/// in one read-only statement and compares the outputs (see
 /// `commands::intent_check`). The verdict goes on `output.intent_check`
 /// only; the intent itself is persisted in the `RunPlan`. The verdict never
 /// gates and never changes the exit code.

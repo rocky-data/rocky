@@ -778,6 +778,34 @@ impl WarehouseAdapter for DuckDbWarehouseAdapter {
         .map_err(|e| join_error(&e))?
     }
 
+    /// `DESCRIBE SELECT * FROM (<sql>)` binds the query and does not run it.
+    ///
+    /// The `SELECT *` matters: it renames a repeated column as `CREATE TABLE
+    /// AS` does (`id`, `id_1`). A bare `DESCRIBE <sql>` returns `id` twice.
+    async fn describe_query(&self, sql: &str) -> AdapterResult<Vec<ColumnInfo>> {
+        // The newlines end a trailing `--` comment in `sql`.
+        let result = self
+            .execute_query(&format!("DESCRIBE SELECT * FROM (\n{sql}\n)"))
+            .await?;
+        result
+            .rows
+            .iter()
+            .map(|row| {
+                let text = |i: usize| row.get(i).and_then(|v| v.as_str());
+                match (text(0), text(1)) {
+                    (Some(name), Some(data_type)) => Ok(ColumnInfo {
+                        name: name.to_string(),
+                        data_type: data_type.to_string(),
+                        nullable: text(2).is_none_or(|v| !v.eq_ignore_ascii_case("NO")),
+                    }),
+                    _ => Err(AdapterError::msg(format!(
+                        "unexpected DESCRIBE row: {row:?}"
+                    ))),
+                }
+            })
+            .collect()
+    }
+
     /// The file space each table's column segments occupy: the distinct
     /// storage blocks they sit in, times the database's block size. An
     /// estimate ([`StoredBytesBasis::AllocatedBlocks`]); see that variant for
@@ -1550,6 +1578,49 @@ mod tests {
         let adapter = DuckDbWarehouseAdapter::in_memory().unwrap();
         let sql = adapter.dialect().create_table_as("t", "SELECT 1");
         assert!(sql.contains("CREATE OR REPLACE TABLE t"));
+    }
+
+    #[tokio::test]
+    async fn describe_query_names_and_types_match_a_table_built_from_it() {
+        let adapter = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for (i, sql) in [
+            "SELECT 1 AS id, 'a' AS id, 2.50 AS ID, NULL AS n",
+            "SELECT [1] AS l, {'a': NULL} AS s, 'x' COLLATE NOCASE AS c",
+            r#"SELECT 1 AS "a "" b", 2 -- comment"#,
+            "SELECT * FROM test_all_types()",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let described = adapter.describe_query(sql).await.expect(sql);
+            adapter
+                .execute_statement(&format!("CREATE TABLE built_{i} AS {sql}\n"))
+                .await
+                .expect(sql);
+            let built = adapter
+                .execute_query(&format!(
+                    "SELECT column_name, data_type FROM information_schema.columns \
+                     WHERE table_name = 'built_{i}' ORDER BY ordinal_position"
+                ))
+                .await
+                .unwrap();
+            let described: Vec<_> = described
+                .iter()
+                .map(|c| (c.name.as_str(), c.data_type.as_str()))
+                .collect();
+            let built: Vec<_> = built
+                .rows
+                .iter()
+                .map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap()))
+                .collect();
+            assert_eq!(described, built, "{sql}");
+        }
+        assert!(
+            adapter
+                .describe_query("SELECT nope FROM nowhere")
+                .await
+                .is_err()
+        );
     }
 
     /// Conformance test for the default `clone_table_for_branch` impl.

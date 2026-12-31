@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **plan:** `rocky plan --intent refactor` now only reads (#3365). Before, it built temporary tables inside a DuckDB transaction and rolled it back. Now it runs each model's SQL as a subquery and compares both sides in one statement. Verdicts, reasons and the JSON shape are the same. A model whose SQL writes data, such as a `WITH` clause that holds an `INSERT`, is now `unverified` with `build_failed`. The check still runs on DuckDB only.
+
 ### Fixed
 
 - **compile, lineage, run:** DuckDB's `email.upper()` now counts as a read of `email`, as `upper(email)` does (#3372). Before, Rocky took `email` for a schema name, so the import check did not report `E030` when a producer dropped that column, `rocky lineage` showed no source, and the column-level skip did not compare the column. DuckDB also writes a function in a schema this way, and Rocky cannot always tell the two apart. For a call such as `my_schema.my_function(email)`, `email.my_macro(id)` or `my_struct.field.upper()`, three things change. Lineage keeps the sources of the arguments and marks the model as incomplete (`unattributed_column`). The import check counts the first name as a possible read. The column-level skip builds the model, unless its upstream has a column with that name to compare. This applies to DuckDB, to a model with DuckDB among its targets, and to a warehouse Rocky does not know. Other warehouses are read as before.

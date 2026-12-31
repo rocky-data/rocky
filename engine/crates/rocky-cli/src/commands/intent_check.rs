@@ -5,21 +5,23 @@
 //!
 //! ```text
 //!   base ref ──▶ compile ─┐
-//!                         ├─▶ changed models ─▶ per model, one DuckDB transaction:
-//!   working tree ─▶ compile ┘     BEGIN
-//!                                 CREATE TEMP TABLE rocky_ic_b0..b5 AS <base SQL>
-//!                                 CREATE TEMP TABLE rocky_ic_h0..h1 AS <head SQL>
-//!                                 compare schema, probes, EXCEPT ALL both ways
-//!                                 ROLLBACK
+//!                         ├─▶ changed models ─▶ per model, read-only statements:
+//!   working tree ─▶ compile ┘     1. the output schema of each side
+//!                                 2. probes: a fingerprint of one side each
+//!                                 3. compare: both sides in one statement
 //! ```
+//!
+//! The check creates no table and opens no transaction. The model SQL runs
+//! only as a subquery, and it is the only item of its `FROM` clause. So it
+//! cannot read a name or a column that the check adds ([`output_of`]).
 //!
 //! The predicate for `refactor`: the same schema (column names, types and
 //! order), and equal multisets of rows. Equality is exact (RV2-D4).
 //!
 //! # One input snapshot (RV2-D2)
 //!
-//! Both sides of a model build inside one transaction, so they read one
-//! snapshot of the upstream tables. Both sides run the model SQL with its
+//! The compare statement computes both sides, so they read one snapshot of
+//! the upstream tables. Both sides run the model SQL with its
 //! table references unchanged, so they read the same MATERIALIZED upstream
 //! tables, even when an upstream model also changed. Such upstream models are
 //! listed in `upstream_changed`. Per-model matches therefore do not compose
@@ -34,12 +36,17 @@
 //!
 //! # Nondeterminism
 //!
-//! DuckDB pins `now()` and `current_timestamp` to the transaction start, so
-//! two builds in one transaction agree on them. Probes alone would then say
-//! `match`. A static scan of both SQL bodies
-//! ([`rocky_sql::determinism::contains_volatile_builtin`]) catches those.
-//! The probes (extra builds of the same SQL) catch the rest, such as
-//! `USING SAMPLE`.
+//! A static scan of both SQL bodies
+//! ([`rocky_sql::determinism::contains_volatile_builtin`]) catches the clock
+//! and other volatile builtins. DuckDB pins `now()` within a statement, and
+//! two statements can agree on `current_date`, so the probes alone could say
+//! `match`. The probes (extra builds of the same SQL) catch the rest, such
+//! as `USING SAMPLE`.
+//!
+//! A probe returns a fingerprint: the row count and the sum of one hash per
+//! row. Equal fingerprints do not prove equal rows. So a fingerprint only
+//! ever turns a verdict into `unverified`. The exact grouped compare alone
+//! decides `match`.
 //!
 //! # Trust
 //!
@@ -54,7 +61,7 @@ use anyhow::{Context, Result};
 use rocky_compiler::compile::CompileResult;
 use rocky_core::models::SurrogateKeySpec;
 use rocky_core::traits::{SqlDialect, WarehouseAdapter};
-use rocky_ir::{MaterializationStrategy, ModelIr, ModelIrVariant};
+use rocky_ir::{ColumnInfo, MaterializationStrategy, ModelIr, ModelIrVariant};
 
 use crate::output::{
     INTENT_CHECK_CAVEAT, IntentCheckOutput, IntentCheckReason, IntentCheckSummary, IntentColumn,
@@ -63,9 +70,6 @@ use crate::output::{
 
 /// Extra builds of the base SQL used to detect nondeterminism.
 pub(crate) const PROBES: u32 = 5;
-
-/// Prefix of every temporary table the check creates.
-pub(crate) const TEMP_PREFIX: &str = "rocky_ic_";
 
 /// The only adapter type P1 runs builds on (RV2-D6).
 const SUPPORTED_ADAPTER: &str = "duckdb";
@@ -257,7 +261,10 @@ pub(crate) async fn check_candidates(
         let verdict = match static_verdict(&candidate, adapter_type, base_error) {
             Decision::Decided(verdict) => verdict,
             Decision::Build { base_sql, head_sql } => {
-                let mut v = probe_model(adapter, &candidate.name, base_sql, head_sql).await;
+                let parse_dialect =
+                    rocky_compiler::operand_check::OperandDialect::parse_dialect_of(adapter_type);
+                let mut v =
+                    probe_model(adapter, parse_dialect, &candidate.name, base_sql, head_sql).await;
                 v.upstream_changed = candidate.upstream_changed.clone();
                 if v.verdict == IntentVerdict::Match {
                     v.detail = match_note(&candidate, &v);
@@ -541,7 +548,7 @@ fn static_verdict<'a>(
     for (side, model) in [("base", base), ("head", head)] {
         // The DuckDB driver runs every statement before the last one when it
         // prepares a batch, so a second statement must never reach it.
-        if has_statement_separator(ctas_body(&model.sql), parse_dialect) {
+        if has_statement_separator(subquery_body(&model.sql), parse_dialect) {
             return verdict(
                 IntentVerdict::Unverified,
                 IntentCheckReason::BuildFailed,
@@ -606,8 +613,8 @@ fn empty_verdict(
     }
 }
 
-/// Model SQL as a CTAS body: trailing whitespace and semicolons removed.
-fn ctas_body(sql: &str) -> &str {
+/// Model SQL as a subquery body: trailing whitespace and semicolons removed.
+fn subquery_body(sql: &str) -> &str {
     sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';')
 }
 
@@ -619,6 +626,35 @@ fn has_statement_separator(sql: &str, dialect: rocky_sql::dialect::ParseDialect)
     if rocky_sql::parser::parse_sql_with(sql, dialect).is_ok_and(|stmts| stmts.len() > 1) {
         return true;
     }
+    any_code_char(sql, |c| c == ';')
+}
+
+/// `true` when `sql` closes a bracket that it never opened. Such SQL is not
+/// a statement by itself, but it could end the subquery the check puts it
+/// in and read the names around it.
+fn closes_unopened_bracket(sql: &str, dialect: rocky_sql::dialect::ParseDialect) -> bool {
+    // SQL that parses alone is balanced. The scan covers the rest.
+    if rocky_sql::parser::parse_sql_with(sql, dialect).is_ok() {
+        return false;
+    }
+    let mut open = 0u32;
+    any_code_char(sql, |c| match c {
+        '(' => {
+            open += 1;
+            false
+        }
+        ')' if open == 0 => true,
+        ')' => {
+            open -= 1;
+            false
+        }
+        _ => false,
+    })
+}
+
+/// `true` when `hit` returns `true` for a character of `sql` outside string
+/// literals, quoted identifiers and comments.
+fn any_code_char(sql: &str, mut hit: impl FnMut(char) -> bool) -> bool {
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -667,7 +703,7 @@ fn has_statement_separator(sql: &str, dialect: rocky_sql::dialect::ParseDialect)
                 }
                 _ => i += 1,
             }
-        } else if c == ';' {
+        } else if hit(c) {
             return true;
         } else {
             i += 1;
@@ -676,80 +712,69 @@ fn has_statement_separator(sql: &str, dialect: rocky_sql::dialect::ParseDialect)
     false
 }
 
-fn temp_name(tag: &str) -> String {
-    format!("{TEMP_PREFIX}{tag}")
-}
-
-/// Every temporary table the probe step may create.
-fn temp_tags() -> Vec<String> {
-    let mut tags: Vec<String> = (0..=PROBES).map(|i| format!("b{i}")).collect();
-    tags.push("h0".to_string());
-    tags.push("h1".to_string());
-    tags
-}
-
-/// Build both sides in one transaction and compare them. Always rolls back.
+/// Read both sides of a model and compare them.
 async fn probe_model(
     adapter: &dyn WarehouseAdapter,
+    parse_dialect: rocky_sql::dialect::ParseDialect,
     name: &str,
     base_sql: &str,
     head_sql: &str,
 ) -> ModelIntentVerdict {
-    if let Err(e) = adapter.execute_statement("BEGIN TRANSACTION").await {
-        return empty_verdict(
-            name,
-            IntentVerdict::Unverified,
-            Some(IntentCheckReason::BuildFailed),
-            Some(format!("BEGIN TRANSACTION failed: {e}")),
-        );
-    }
-    let outcome = probe_in_transaction(adapter, name, base_sql, head_sql).await;
-    // ROLLBACK drops the temporary tables and also recovers a transaction
-    // that an error aborted (verified on the DuckDB version in Cargo.lock).
-    if let Err(e) = adapter.execute_statement("ROLLBACK").await {
-        // Last resort: drop by name so no `rocky_ic_*` table survives.
-        for tag in temp_tags() {
-            let _ = adapter
-                .execute_statement(&format!(
-                    "DROP TABLE IF EXISTS temp.main.{}",
-                    temp_name(&tag)
-                ))
-                .await;
-        }
-        return empty_verdict(
-            name,
-            IntentVerdict::Unverified,
-            Some(IntentCheckReason::BuildFailed),
-            Some(format!("ROLLBACK failed: {e}")),
-        );
-    }
-    match outcome {
-        Ok(verdict) => verdict,
-        Err(detail) => empty_verdict(
-            name,
-            IntentVerdict::Unverified,
-            Some(IntentCheckReason::BuildFailed),
-            Some(detail),
-        ),
-    }
+    let base = Side {
+        label: "base",
+        sql: subquery_body(base_sql),
+    };
+    let head = Side {
+        label: "head",
+        sql: subquery_body(head_sql),
+    };
+    compare_sides(adapter, parse_dialect, name, base, head)
+        .await
+        .unwrap_or_else(|detail| {
+            empty_verdict(
+                name,
+                IntentVerdict::Unverified,
+                Some(IntentCheckReason::BuildFailed),
+                Some(detail),
+            )
+        })
 }
 
-async fn probe_in_transaction(
-    adapter: &dyn WarehouseAdapter,
-    name: &str,
-    base_sql: &str,
-    head_sql: &str,
-) -> std::result::Result<ModelIntentVerdict, String> {
-    let base_sql = ctas_body(base_sql);
-    let head_sql = ctas_body(head_sql);
-    for i in 0..=PROBES {
-        build(adapter, &format!("b{i}"), base_sql, "base").await?;
-    }
-    build(adapter, "h0", head_sql, "head").await?;
-    build(adapter, "h1", head_sql, "head").await?;
+/// One side as the check runs it.
+#[derive(Clone, Copy)]
+struct Side<'a> {
+    /// `base` or `head`, as `detail` names it.
+    label: &'static str,
+    sql: &'a str,
+}
 
-    let schema_base = columns(adapter, "b0").await?;
-    let schema_head = columns(adapter, "h0").await?;
+/// The order matters. A side that fails at run time must fail in its own
+/// probe, so `detail` can name it, and before a schema difference is
+/// reported.
+async fn compare_sides(
+    adapter: &dyn WarehouseAdapter,
+    parse_dialect: rocky_sql::dialect::ParseDialect,
+    name: &str,
+    base: Side<'_>,
+    head: Side<'_>,
+) -> std::result::Result<ModelIntentVerdict, String> {
+    for side in [base, head] {
+        if closes_unopened_bracket(side.sql, parse_dialect) {
+            return Err(format!(
+                "the {} SQL closes a bracket that it does not open",
+                side.label
+            ));
+        }
+    }
+    let schema_base = output_schema(adapter, base).await?;
+    let schema_head = output_schema(adapter, head).await?;
+
+    let mut base_probes = Vec::new();
+    for _ in 0..PROBES {
+        base_probes.push(fingerprint(adapter, base, schema_base.len()).await?);
+    }
+    let head_probe = fingerprint(adapter, head, schema_head.len()).await?;
+
     if schema_base != schema_head {
         return Ok(ModelIntentVerdict {
             schema_base: Some(schema_base),
@@ -763,141 +788,205 @@ async fn probe_in_transaction(
         });
     }
 
-    let probe_pairs = (1..=PROBES)
-        .map(|i| ("b0".to_string(), format!("b{i}"), "base"))
-        .chain(std::iter::once((
-            "h0".to_string(),
-            "h1".to_string(),
-            "head",
-        )));
-    for (first, other, side) in probe_pairs {
-        let d = diff(adapter, &first, &other).await?;
-        if !d.is_equal() {
+    let c = compare(adapter, base, head, schema_base.len()).await?;
+    for (side, built, probes) in [
+        (base, &c.base, base_probes.as_slice()),
+        (head, &c.head, std::slice::from_ref(&head_probe)),
+    ] {
+        if let Some(probe) = probes.iter().find(|p| *p != built) {
             return Ok(empty_verdict(
                 name,
                 IntentVerdict::Unverified,
                 Some(IntentCheckReason::Nondeterministic),
                 Some(format!(
-                    "two builds of the {side} SQL in one transaction differ \
-                     ({} and {} rows differ)",
-                    d.only_left, d.only_right
+                    "two builds of the {} SQL differ ({} and {} rows)",
+                    side.label, built.rows, probe.rows
                 )),
             ));
         }
     }
 
-    let d = diff(adapter, "b0", "h0").await?;
-    let (verdict, reason) = if d.is_equal() {
+    let equal = c.only_base == 0 && c.only_head == 0 && c.base.rows == c.head.rows;
+    let (verdict, reason) = if equal {
         (IntentVerdict::Match, None)
     } else {
         (IntentVerdict::Mismatch, Some(IntentCheckReason::RowsDiffer))
     };
     Ok(ModelIntentVerdict {
-        rows_base: Some(d.rows_left),
-        rows_head: Some(d.rows_right),
-        rows_only_in_base: Some(d.only_left),
-        rows_only_in_head: Some(d.only_right),
+        rows_base: Some(c.base.rows),
+        rows_head: Some(c.head.rows),
+        rows_only_in_base: Some(c.only_base),
+        rows_only_in_head: Some(c.only_head),
         ..empty_verdict(name, verdict, reason, None)
     })
 }
 
-async fn build(
+/// The output columns of one side. This binds the SQL and does not run it.
+async fn output_schema(
     adapter: &dyn WarehouseAdapter,
-    tag: &str,
-    sql: &str,
-    side: &str,
-) -> std::result::Result<(), String> {
-    // `static_verdict` already refused SQL with a second statement. Any
-    // write that still got here runs inside the transaction and is rolled
-    // back with it.
-    adapter
-        .execute_query(&format!("CREATE TEMP TABLE {} AS\n{sql}\n", temp_name(tag)))
+    side: Side<'_>,
+) -> std::result::Result<Vec<IntentColumn>, String> {
+    let columns = adapter
+        .describe_query(side.sql)
         .await
-        .map(|_| ())
-        .map_err(|e| format!("the {side} build failed: {e}"))
+        .map_err(|e| format!("the {} build failed: {e}", side.label))?;
+    if columns.is_empty() {
+        return Err(format!("the {} SQL returns no column", side.label));
+    }
+    Ok(columns
+        .into_iter()
+        .map(
+            |ColumnInfo {
+                 name, data_type, ..
+             }| IntentColumn { name, data_type },
+        )
+        .collect())
 }
 
-async fn columns(
+/// The names the check gives to `width` output columns, by position. A
+/// repeated or quoted column name then needs no care in the SQL below.
+fn positional_columns(width: usize) -> Vec<String> {
+    (0..width).map(|i| format!("rocky_ic_c{i}")).collect()
+}
+
+/// A `FROM` clause that reads the output of `sql`, with `columns` as its
+/// column names.
+///
+/// The model SQL is a plain subquery and the only item of the clause. A
+/// `WITH` name of the check could hide a table that the model reads. A
+/// second item could lend it a column, because DuckDB joins laterally
+/// without the keyword. The newlines end a trailing `--` comment.
+fn output_of(sql: &str, columns: &[String]) -> String {
+    format!("FROM (\n{sql}\n) AS rocky_ic_q({})", columns.join(", "))
+}
+
+/// The row count of one build and the sum of one hash per row. It does not
+/// depend on the row order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fingerprint {
+    rows: u64,
+    hash_sum: String,
+}
+
+/// Build one side once and return its fingerprint.
+async fn fingerprint(
     adapter: &dyn WarehouseAdapter,
-    tag: &str,
-) -> std::result::Result<Vec<IntentColumn>, String> {
+    side: Side<'_>,
+    width: usize,
+) -> std::result::Result<Fingerprint, String> {
+    let failed = |e: String| format!("the {} build failed: {e}", side.label);
+    let columns = positional_columns(width);
+    let dialect = adapter.dialect();
+    let row_hash = dialect
+        .row_hash_expr(&columns)
+        .map_err(|e| failed(e.to_string()))?;
+    let sql = format!(
+        "SELECT COUNT(*), CAST(COALESCE(SUM(rocky_ic_h), 0) AS {text}) \
+         FROM (SELECT {row_hash} AS rocky_ic_h {output}) AS rocky_ic_r",
+        text = dialect.string_type_name(),
+        output = output_of(side.sql, &columns),
+    );
+    let row = single_row(adapter, &sql).await.map_err(failed)?;
+    Ok(Fingerprint {
+        rows: count_at(&row, 0)?,
+        hash_sum: text_at(&row, 1)?,
+    })
+}
+
+/// Both sides compared as multisets, from one statement.
+#[derive(Debug)]
+struct Comparison {
+    base: Fingerprint,
+    head: Fingerprint,
+    only_base: u64,
+    only_head: u64,
+}
+
+/// The statement tags each row with its side, groups equal rows and counts
+/// both sides per group. `GROUP BY` treats two `NULL`s as equal, and two
+/// `NaN`s, as `EXCEPT ALL` does.
+///
+/// The hash is taken before the grouping: rows of one group can differ as
+/// text (`0.0` and `-0.0`), so a hash of the group would not equal a probe.
+async fn compare(
+    adapter: &dyn WarehouseAdapter,
+    base: Side<'_>,
+    head: Side<'_>,
+    width: usize,
+) -> std::result::Result<Comparison, String> {
+    let failed = |e: String| format!("comparing the outputs failed: {e}");
+    let columns = positional_columns(width);
+    let dialect = adapter.dialect();
+    let row_hash = dialect
+        .row_hash_expr(&columns)
+        .map_err(|e| failed(e.to_string()))?;
+    let sql = format!(
+        "SELECT \
+         CAST(COALESCE(SUM(rocky_ic_nb), 0) AS BIGINT), \
+         CAST(COALESCE(SUM(rocky_ic_nh), 0) AS BIGINT), \
+         CAST(COALESCE(SUM(CASE WHEN rocky_ic_nb > rocky_ic_nh \
+         THEN rocky_ic_nb - rocky_ic_nh ELSE 0 END), 0) AS BIGINT), \
+         CAST(COALESCE(SUM(CASE WHEN rocky_ic_nh > rocky_ic_nb \
+         THEN rocky_ic_nh - rocky_ic_nb ELSE 0 END), 0) AS BIGINT), \
+         CAST(COALESCE(SUM(rocky_ic_hb), 0) AS {text}), \
+         CAST(COALESCE(SUM(rocky_ic_hh), 0) AS {text}) \
+         FROM (SELECT SUM(rocky_ic_b) AS rocky_ic_nb, SUM(rocky_ic_h) AS rocky_ic_nh, \
+         SUM(rocky_ic_fb) AS rocky_ic_hb, SUM(rocky_ic_fh) AS rocky_ic_hh \
+         FROM (SELECT {cols}, 1 AS rocky_ic_b, 0 AS rocky_ic_h, \
+         {row_hash} AS rocky_ic_fb, 0 AS rocky_ic_fh {base_output} \
+         UNION ALL \
+         SELECT {cols}, 0, 1, 0, {row_hash} {head_output}) AS rocky_ic_u \
+         GROUP BY {cols}) AS rocky_ic_g",
+        text = dialect.string_type_name(),
+        cols = columns.join(", "),
+        base_output = output_of(base.sql, &columns),
+        head_output = output_of(head.sql, &columns),
+    );
+    let row = single_row(adapter, &sql).await.map_err(failed)?;
+    Ok(Comparison {
+        base: Fingerprint {
+            rows: count_at(&row, 0)?,
+            hash_sum: text_at(&row, 4)?,
+        },
+        head: Fingerprint {
+            rows: count_at(&row, 1)?,
+            hash_sum: text_at(&row, 5)?,
+        },
+        only_base: count_at(&row, 2)?,
+        only_head: count_at(&row, 3)?,
+    })
+}
+
+async fn single_row(
+    adapter: &dyn WarehouseAdapter,
+    sql: &str,
+) -> std::result::Result<Vec<serde_json::Value>, String> {
     let result = adapter
-        .execute_query(&format!(
-            "SELECT column_name, data_type FROM information_schema.columns \
-             WHERE table_catalog = 'temp' AND table_schema = 'main' AND table_name = '{}' \
-             ORDER BY ordinal_position",
-            temp_name(tag)
-        ))
+        .execute_query(sql)
         .await
-        .map_err(|e| format!("reading the output schema failed: {e}"))?;
+        .map_err(|e| e.to_string())?;
     result
         .rows
-        .iter()
-        .map(|row| match (row.first(), row.get(1)) {
-            (Some(serde_json::Value::String(name)), Some(serde_json::Value::String(ty))) => {
-                Ok(IntentColumn {
-                    name: name.clone(),
-                    data_type: ty.clone(),
-                })
-            }
-            other => Err(format!("unexpected information_schema row: {other:?}")),
-        })
-        .collect()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the statement returned no row".to_string())
 }
 
-/// Multiset difference between two built tables, both directions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Diff {
-    rows_left: u64,
-    rows_right: u64,
-    only_left: u64,
-    only_right: u64,
-}
-
-impl Diff {
-    fn is_equal(&self) -> bool {
-        self.only_left == 0 && self.only_right == 0 && self.rows_left == self.rows_right
+fn count_at(row: &[serde_json::Value], i: usize) -> std::result::Result<u64, String> {
+    match row.get(i) {
+        Some(serde_json::Value::String(s)) => s
+            .parse::<u64>()
+            .map_err(|e| format!("bad count '{s}': {e}")),
+        Some(serde_json::Value::Number(n)) => n.as_u64().ok_or_else(|| format!("bad count '{n}'")),
+        other => Err(format!("bad count {other:?}")),
     }
 }
 
-async fn diff(
-    adapter: &dyn WarehouseAdapter,
-    left: &str,
-    right: &str,
-) -> std::result::Result<Diff, String> {
-    let l = format!("temp.main.{}", temp_name(left));
-    let r = format!("temp.main.{}", temp_name(right));
-    let result = adapter
-        .execute_query(&format!(
-            "SELECT \
-             (SELECT count(*) FROM {l}), \
-             (SELECT count(*) FROM {r}), \
-             (SELECT count(*) FROM (SELECT * FROM {l} EXCEPT ALL SELECT * FROM {r})), \
-             (SELECT count(*) FROM (SELECT * FROM {r} EXCEPT ALL SELECT * FROM {l}))"
-        ))
-        .await
-        .map_err(|e| format!("comparing the outputs failed: {e}"))?;
-    let row = result
-        .rows
-        .first()
-        .ok_or_else(|| "comparing the outputs returned no row".to_string())?;
-    let count = |i: usize| -> std::result::Result<u64, String> {
-        match row.get(i) {
-            Some(serde_json::Value::String(s)) => s
-                .parse::<u64>()
-                .map_err(|e| format!("bad count '{s}': {e}")),
-            Some(serde_json::Value::Number(n)) => {
-                n.as_u64().ok_or_else(|| format!("bad count '{n}'"))
-            }
-            other => Err(format!("bad count {other:?}")),
-        }
-    };
-    Ok(Diff {
-        rows_left: count(0)?,
-        rows_right: count(1)?,
-        only_left: count(2)?,
-        only_right: count(3)?,
-    })
+fn text_at(row: &[serde_json::Value], i: usize) -> std::result::Result<String, String> {
+    match row.get(i) {
+        Some(serde_json::Value::String(s)) => Ok(s.clone()),
+        other => Err(format!("bad fingerprint {other:?}")),
+    }
 }
 
 /// Text-mode render for `rocky plan --intent` (table output).
@@ -1025,14 +1114,41 @@ mod tests {
         out.models.into_iter().next().expect("one verdict")
     }
 
-    async fn leftover_temp_tables(adapter: &DuckDbWarehouseAdapter) -> String {
-        let r = adapter
+    /// `sql` compared by the check, and by `EXCEPT ALL` over two tables. The
+    /// counts are (base rows, head rows, only in base, only in head).
+    async fn assert_as_except_all(base: &str, head: &str) -> ModelIntentVerdict {
+        let adapter = seeded().await;
+        let v = check_one(&adapter, "duckdb", candidate(base, head)).await;
+        for (name, sql) in [("x_base", base), ("x_head", head)] {
+            adapter
+                .execute_statement(&format!("CREATE TABLE {name} AS {sql}"))
+                .await
+                .expect("build the expected side");
+        }
+        let expected = adapter
             .execute_query(
-                "SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'rocky_ic_%'",
+                "SELECT (SELECT count(*) FROM x_base), (SELECT count(*) FROM x_head), \
+                 (SELECT count(*) FROM (FROM x_base EXCEPT ALL FROM x_head)), \
+                 (SELECT count(*) FROM (FROM x_head EXCEPT ALL FROM x_base))",
             )
             .await
-            .expect("count temp tables");
-        r.rows[0][0].as_str().expect("count").to_string()
+            .expect("EXCEPT ALL");
+        let expected: Vec<Option<u64>> = (0..4)
+            .map(|i| Some(count_at(&expected.rows[0], i).expect("count")))
+            .collect();
+        assert_eq!(
+            vec![
+                v.rows_base,
+                v.rows_head,
+                v.rows_only_in_base,
+                v.rows_only_in_head
+            ],
+            expected,
+            "{base} | {head} | {v:?}"
+        );
+        let equal = expected[2] == Some(0) && expected[3] == Some(0);
+        assert_eq!(v.verdict == IntentVerdict::Match, equal, "{v:?}");
+        v
     }
 
     #[tokio::test]
@@ -1054,7 +1170,6 @@ mod tests {
             (v.rows_only_in_base, v.rows_only_in_head),
             (Some(0), Some(0))
         );
-        assert_eq!(leftover_temp_tables(&adapter).await, "0");
     }
 
     #[tokio::test]
@@ -1182,7 +1297,7 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_clock_is_caught_by_the_static_scan() {
-        // DuckDB pins now() inside a transaction, so probes alone agree.
+        // DuckDB pins now() inside a statement, so the compare alone agrees.
         let adapter = seeded().await;
         let v = check_one(
             &adapter,
@@ -1208,11 +1323,10 @@ mod tests {
         let v = check_one(&adapter, "duckdb", candidate(sql, sql)).await;
         assert_eq!(v.verdict, IntentVerdict::Unverified, "{v:?}");
         assert_eq!(v.reason, Some(IntentCheckReason::Nondeterministic));
-        assert_eq!(leftover_temp_tables(&adapter).await, "0");
     }
 
     #[tokio::test]
-    async fn failed_build_rolls_back_and_reports() {
+    async fn a_failed_build_names_its_side() {
         let adapter = seeded().await;
         let v = check_one(
             &adapter,
@@ -1230,12 +1344,22 @@ mod tests {
                 .unwrap_or("")
                 .contains("head build failed")
         );
-        assert_eq!(leftover_temp_tables(&adapter).await, "0");
-        // The connection is usable after the aborted transaction.
-        adapter
-            .execute_query("SELECT 1")
-            .await
-            .expect("connection recovered");
+        let v = check_one(
+            &adapter,
+            "duckdb",
+            candidate(
+                "SELECT CAST('x' AS INTEGER) AS id FROM t",
+                "SELECT id FROM t",
+            ),
+        )
+        .await;
+        assert!(
+            v.detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("base build failed"),
+            "{v:?}"
+        );
     }
 
     #[tokio::test]
@@ -1284,8 +1408,7 @@ mod tests {
     }
 
     /// A quote inside a dollar-quoted string must not hide a second
-    /// statement. A `COPY ... TO` outside the transaction would otherwise
-    /// write a file that ROLLBACK cannot undo.
+    /// statement. A `COPY ... TO` would otherwise write a file.
     #[tokio::test]
     async fn a_dollar_quoted_quote_does_not_hide_a_second_statement() {
         let adapter = seeded().await;
@@ -1298,6 +1421,321 @@ mod tests {
         let v = check_one(&adapter, "duckdb", candidate("SELECT id FROM t", &head)).await;
         assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
         assert!(!out.exists(), "the second statement must never run");
+    }
+
+    /// DuckDB's own query log holds every statement it ran.
+    #[tokio::test]
+    async fn the_check_sends_only_reads() {
+        let adapter = seeded().await;
+        adapter
+            .execute_statement("CALL enable_logging('QueryLog')")
+            .await
+            .expect("log");
+        for (base, head) in [
+            ("SELECT id FROM t", "SELECT t.id FROM t"),
+            ("SELECT id FROM t", "SELECT id FROM t WHERE id > 1"),
+            ("SELECT id FROM t", "SELECT id, label FROM t"),
+            (
+                "SELECT id FROM t",
+                "SELECT CAST('x' AS INTEGER) AS id FROM t",
+            ),
+        ] {
+            check_one(&adapter, "duckdb", candidate(base, head)).await;
+        }
+        let log = adapter
+            .execute_query("SELECT message FROM duckdb_logs() WHERE type = 'QueryLog'")
+            .await
+            .expect("read the log");
+        let statements: Vec<&str> = log
+            .rows
+            .iter()
+            .filter_map(|r| r[0].as_str())
+            .filter(|q| !q.contains("enable_logging") && !q.contains("duckdb_logs"))
+            .collect();
+        // Two schema reads, six probes and one compare, for the first model.
+        assert!(statements.len() >= 9, "{statements:#?}");
+        assert!(statements.iter().any(|q| q.contains("UNION ALL")));
+        for q in statements {
+            assert!(
+                q.starts_with("SELECT ") || q.starts_with("DESCRIBE SELECT "),
+                "not a read: {q}"
+            );
+            for word in ["CREATE", "BEGIN", "ROLLBACK", "DROP"] {
+                assert!(!q.to_uppercase().contains(word), "{word} in {q}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_compare_agrees_with_except_all() {
+        for (base, head) in [
+            // Duplicates.
+            (
+                "SELECT unnest([1, 1, 1, 2]) AS x",
+                "SELECT unnest([1, 2, 2, 3]) AS x",
+            ),
+            // NULLs, repeated and against the text 'NULL'.
+            (
+                "SELECT * FROM (VALUES (1, NULL), (1, NULL), (NULL, 'a')) AS v(a, b)",
+                "SELECT * FROM (VALUES (1, NULL), (1, 'NULL'), (NULL, 'a')) AS v(a, b)",
+            ),
+            (
+                "SELECT * FROM (VALUES (NULL, 1), (NULL, 1)) AS v(a, b)",
+                "SELECT * FROM (VALUES (NULL, 1), (NULL, 1)) AS w(a, b)",
+            ),
+            // A value swap between two rows.
+            (
+                "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(a, b)",
+                "SELECT * FROM (VALUES (1, 'b'), (2, 'a')) AS v(a, b)",
+            ),
+            // NaN, and the two zeros.
+            (
+                "SELECT unnest(['nan'::DOUBLE, 0.0, 1.0]) AS x",
+                "SELECT unnest(['nan'::DOUBLE, -0.0, 1.0]) AS x",
+            ),
+            (
+                "SELECT 'nan'::DOUBLE AS x",
+                "SELECT CAST(NULL AS DOUBLE) AS x",
+            ),
+            // Empty on one side, and on both.
+            ("SELECT id FROM t", "SELECT id FROM t WHERE false"),
+            (
+                "SELECT id FROM t WHERE false",
+                "SELECT id FROM t WHERE false",
+            ),
+            // SQL that DuckDB rewrites into two statements.
+            (
+                "PIVOT t ON label USING sum(id) GROUP BY amount",
+                "PIVOT t ON label USING max(id) GROUP BY amount",
+            ),
+            // Text that DuckDB compares without case.
+            (
+                "SELECT 'A' COLLATE NOCASE AS x",
+                "SELECT 'a' COLLATE NOCASE AS x",
+            ),
+        ] {
+            assert_as_except_all(base, head).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quoted_column_name_keeps_the_verdict() {
+        let sql = r#"SELECT id AS "we ird"" (x)", label AS "select" FROM t"#;
+        let v = assert_as_except_all(sql, sql).await;
+        assert_eq!(v.verdict, IntentVerdict::Match, "{v:?}");
+        let v = assert_as_except_all(sql, &format!("{sql} WHERE id > 1")).await;
+        assert_eq!(v.reason, Some(IntentCheckReason::RowsDiffer), "{v:?}");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_column_name_keeps_the_verdict() {
+        let sql = |a: &str, b: &str| {
+            format!("SELECT {a}.id, {b}.id FROM t AS a JOIN t AS b ON a.id <= b.id")
+        };
+        let v = assert_as_except_all(&sql("a", "b"), &sql("a", "b")).await;
+        assert_eq!(v.verdict, IntentVerdict::Match, "{v:?}");
+        let v = assert_as_except_all(&sql("a", "b"), &sql("b", "a")).await;
+        assert_eq!(v.reason, Some(IntentCheckReason::RowsDiffer), "{v:?}");
+    }
+
+    /// `DESCRIBE` does not run the SQL, so the schema difference is known
+    /// first. The failure still wins.
+    #[tokio::test]
+    async fn a_runtime_failure_wins_over_a_schema_difference() {
+        let adapter = seeded().await;
+        let v = check_one(
+            &adapter,
+            "duckdb",
+            candidate(
+                "SELECT id FROM t",
+                "SELECT CAST('x' AS INTEGER) AS other FROM t",
+            ),
+        )
+        .await;
+        assert_eq!(v.verdict, IntentVerdict::Unverified, "{v:?}");
+        assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed));
+        assert!(
+            v.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("head build failed")),
+            "{v:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trailing_line_comment_still_runs() {
+        let adapter = seeded().await;
+        let v = check_one(
+            &adapter,
+            "duckdb",
+            candidate("SELECT id FROM t -- base", "SELECT id FROM t; -- head"),
+        )
+        .await;
+        // The `;` before the comment is refused before any query, as before.
+        assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
+        let v = check_one(
+            &adapter,
+            "duckdb",
+            candidate("SELECT id FROM t -- base", "SELECT id FROM t -- head"),
+        )
+        .await;
+        assert_eq!(v.verdict, IntentVerdict::Match, "{v:?}");
+    }
+
+    /// Every name the check writes into its SQL.
+    const HELPER_NAMES: [&str; 13] = [
+        "rocky_ic_q",
+        "rocky_ic_r",
+        "rocky_ic_u",
+        "rocky_ic_g",
+        "rocky_ic_c0",
+        "rocky_ic_b",
+        "rocky_ic_h",
+        "rocky_ic_fb",
+        "rocky_ic_fh",
+        "rocky_ic_nb",
+        "rocky_ic_nh",
+        "rocky_ic_hb",
+        "rocky_ic_hh",
+    ];
+
+    #[tokio::test]
+    async fn a_helper_name_never_hides_a_table_or_a_column_of_the_model() {
+        for name in HELPER_NAMES.into_iter().chain(["base", "head"]) {
+            let adapter = seeded().await;
+            adapter
+                .execute_statement(&format!(
+                    "CREATE TABLE {name} AS SELECT x, x AS {name} FROM range(5) AS r(x)"
+                ))
+                .await
+                .expect("seed");
+            let v = check_one(
+                &adapter,
+                "duckdb",
+                candidate(
+                    &format!("SELECT x, {name}.{name} FROM {name} WHERE x > 2"),
+                    &format!("SELECT x, {name}.{name} FROM {name}"),
+                ),
+            )
+            .await;
+            assert_eq!(
+                v.reason,
+                Some(IntentCheckReason::RowsDiffer),
+                "{name}: {v:?}"
+            );
+            assert_eq!((v.rows_base, v.rows_head), (Some(2), Some(5)), "{name}");
+            assert_eq!(
+                (v.rows_only_in_base, v.rows_only_in_head),
+                (Some(0), Some(3))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_check_lends_no_column_to_the_model() {
+        let adapter = seeded().await;
+        for name in HELPER_NAMES {
+            let sql = format!("SELECT {name} FROM t");
+            let v = check_one(&adapter, "duckdb", candidate(&sql, &sql)).await;
+            assert_eq!(
+                v.reason,
+                Some(IntentCheckReason::BuildFailed),
+                "{name}: {v:?}"
+            );
+        }
+    }
+
+    /// The SQL below is not a statement. Inside the brackets of the check it
+    /// would read as two joined subqueries.
+    #[tokio::test]
+    async fn sql_that_closes_the_subquery_is_refused() {
+        let adapter = seeded().await;
+        let sql = "SELECT 1 AS x) AS z(rocky_ic_c0) NATURAL JOIN (SELECT 1 AS rocky_ic_c0";
+        let v = check_one(&adapter, "duckdb", candidate(sql, sql)).await;
+        assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
+        assert!(
+            v.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("closes a bracket")),
+            "{v:?}"
+        );
+        for sql in [
+            "SELECT ')' AS a",
+            "SELECT (1) AS a -- )",
+            "FROM t SELECT (id)",
+        ] {
+            assert!(
+                !closes_unopened_bracket(sql, rocky_sql::dialect::ParseDialect::UNTARGETED),
+                "{sql}"
+            );
+        }
+    }
+
+    /// DuckDB, except that a query holding `fail_on` fails.
+    struct FailingQuery {
+        inner: DuckDbWarehouseAdapter,
+        fail_on: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for FailingQuery {
+        fn dialect(&self) -> &dyn SqlDialect {
+            self.inner.dialect()
+        }
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.inner.execute_statement(sql).await
+        }
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            if sql.contains(self.fail_on) {
+                return Err(rocky_core::traits::AdapterError::msg("refused by the test"));
+            }
+            self.inner.execute_query(sql).await
+        }
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+            self.inner.describe_table(table).await
+        }
+        async fn describe_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+            self.inner.describe_query(sql).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_compare_is_never_a_match() {
+        // Only the compare statement holds `UNION ALL`.
+        for (fail_on, detail) in [
+            ("UNION ALL", "comparing the outputs failed: refused"),
+            ("rocky_ic_r", "the base build failed: refused"),
+        ] {
+            let adapter = FailingQuery {
+                inner: seeded().await,
+                fail_on,
+            };
+            let out = check_candidates(
+                PlanIntent::Refactor,
+                "main",
+                "duckdb",
+                &adapter,
+                vec![candidate("SELECT id FROM t", "SELECT id FROM t")],
+                None,
+            )
+            .await;
+            let v = &out.models[0];
+            assert_eq!(v.verdict, IntentVerdict::Unverified, "{v:?}");
+            assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed));
+            assert!(
+                v.detail.as_deref().is_some_and(|d| d.contains(detail)),
+                "{v:?}"
+            );
+        }
     }
 
     /// A `match` states its limits: a changed target or materialization is
@@ -1469,7 +1907,7 @@ mod tests {
             rocky_sql::dialect::ParseDialect::UNTARGETED
         ));
         assert!(!has_statement_separator(
-            ctas_body("SELECT 1;\n"),
+            subquery_body("SELECT 1;\n"),
             rocky_sql::dialect::ParseDialect::UNTARGETED
         ));
     }

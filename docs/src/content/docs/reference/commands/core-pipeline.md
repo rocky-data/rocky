@@ -266,13 +266,15 @@ A plan that covers transformation models carries a `cost_preview` object: what a
 **Experimental.** `--intent refactor` says that a change keeps the output of every changed model. Rocky checks that claim on the data and reports one verdict per model. A changed model is one whose compiled form differs between `--base` and the working tree.
 
 ```
-  --base ref ──► base SQL ──┐      one DuckDB transaction per model
-                            ├──►  build base 6 times, head 2 times
-  working tree ► head SQL ──┘     compare schema, then rows
-                                  roll back: nothing is kept
+  --base ref ──► base SQL ──┐     read-only statements, per model
+                            ├──►  1. read the schema of each side
+  working tree ► head SQL ──┘     2. probe: base 5 times, head 1 time
+                                  3. compare both sides in one statement
 ```
 
-The check passes when the schema is the same and the two outputs hold the same rows. The schema is the column names, types and order. Rows are compared as multisets (a duplicate row counts). Equality is exact, with no tolerance for floats.
+The check only reads. It creates no table and opens no transaction. A probe runs the SQL of one side again. It catches SQL that gives different rows on each run. Step 3 runs both sides in one statement, so both read the same input data. It does not run when the schemas differ.
+
+The check passes when the schema is the same and the two outputs hold the same rows. The schema is the column names, types and order. Rows are compared as multisets (a duplicate row counts). Equality is exact, with no tolerance for floats. As in DuckDB, `0.0` equals `-0.0`, and `NaN` equals `NaN`.
 
 | Verdict | Reason | Meaning |
 |---|---|---|

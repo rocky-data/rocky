@@ -728,6 +728,20 @@ pub trait WarehouseAdapter: Send + Sync {
     /// Describe a table's columns (name, type, nullable).
     async fn describe_table(&self, table: &TableRef) -> AdapterResult<Vec<ColumnInfo>>;
 
+    /// Describe the columns a query returns (name, type, order), without
+    /// running the query or creating an object.
+    ///
+    /// `sql` is one `SELECT` with no trailing `;`. A repeated column name
+    /// comes back as the warehouse would name it in a table built from the
+    /// query.
+    ///
+    /// The default returns an error. Only `rocky-duckdb` implements this.
+    async fn describe_query(&self, _sql: &str) -> AdapterResult<Vec<ColumnInfo>> {
+        Err(AdapterError::msg(
+            "describe_query not supported by this adapter",
+        ))
+    }
+
     /// The existing target's warehouse-visible kind (table vs view) — see
     /// [`ObjectKind`] (#2037).
     ///
