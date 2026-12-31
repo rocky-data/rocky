@@ -2164,7 +2164,8 @@ mod tests {
             dialects: vec![OperandDialect::Snowflake],
             unruled: Vec::new(),
         });
-        let project = Project::from_models_for_targets(models, &dialects).unwrap();
+        let project =
+            Project::from_models_for_targets(models, &Default::default(), &dialects).unwrap();
         let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
         assert!(graph.model_schema("orders").unwrap().downstream.is_empty());
         assert_eq!(graph.possible_readers("orders"), ["nested", "top"]);
