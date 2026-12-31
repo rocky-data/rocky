@@ -452,6 +452,29 @@ impl<'a> BareReadIndex<'a> {
         bind_bare_read(read, reader, self)
     }
 
+    /// The other models that write a table of `reader`'s own target name, when
+    /// `read` is that name. [`Self::bind`] calls such a read external: it is a
+    /// self-read or a same-named table in another schema, and the search path
+    /// decides. So it may read any of these (#3385). Empty for another read.
+    pub(crate) fn own_name_writers(
+        &self,
+        read: &str,
+        reader: &Model,
+    ) -> impl Iterator<Item = &'a str> {
+        let exact = self.dialects.matches_names_exactly(&reader.config.name);
+        let own = same_identifier(&reader.config.target.table, read, exact);
+        self.by_table
+            .get(&fold_identifier(read))
+            .filter(|_| own)
+            .into_iter()
+            .flatten()
+            .filter(move |m| {
+                m.config.name != reader.config.name
+                    && same_identifier(&m.config.target.table, read, exact)
+            })
+            .map(|m| m.config.name.as_str())
+    }
+
     /// The ephemeral models `read` may name, ignoring case and quotes. For a
     /// read that may be a `WITH` name or a table: its spelling is not kept at
     /// every depth, so [`Self::bind`]'s exact match can miss one.

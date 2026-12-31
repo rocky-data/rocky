@@ -147,7 +147,8 @@ pub struct ModelSchema {
     pub reads: Option<HashMap<String, ReadTarget>>,
     /// Models a read of this model may reach although [`Self::reads`] does
     /// not bind it to them (#3059): an ambiguous or unsure read, a binding
-    /// dropped to break a cycle (`D013`), or a qualified read that several
+    /// dropped to break a cycle (`D013`), a read of the name of this model's
+    /// own table, which another model writes in another schema (#3385), or a qualified read that several
     /// upstream models write. Not serialized.
     #[serde(skip)]
     pub possible_reads: HashSet<String>,
@@ -1216,7 +1217,12 @@ pub fn build_semantic_graph(
                 crate::resolve::BareBinding::Ambiguous(several) => {
                     possible_reads.extend(several.into_iter().filter(|m| can_reach(m, name)));
                 }
-                crate::resolve::BareBinding::External => {}
+                crate::resolve::BareBinding::External => possible_reads.extend(
+                    bare_reads
+                        .own_name_writers(name, model)
+                        .filter(|m| can_reach(m, name))
+                        .map(str::to_string),
+                ),
             }
         }
         let bound = lineage_result
@@ -1238,8 +1244,13 @@ pub fn build_semantic_graph(
                         possible_reads
                             .extend(several.iter().filter(|m| can_reach(m, name)).cloned());
                     }
-                    crate::resolve::BareBinding::Model(_)
-                    | crate::resolve::BareBinding::External => {}
+                    crate::resolve::BareBinding::External => possible_reads.extend(
+                        bare_reads
+                            .own_name_writers(name, model)
+                            .filter(|m| can_reach(m, name))
+                            .map(str::to_string),
+                    ),
+                    crate::resolve::BareBinding::Model(_) => {}
                 }
                 if default_schema.is_some()
                     && let crate::resolve::BareBinding::Model(m) = &binding
@@ -2138,6 +2149,12 @@ mod tests {
 
         let mut inlined = make_model("Inlined", "SELECT 1 AS id");
         inlined.config.strategy = StrategyConfig::Ephemeral;
+        let mut own_name = make_model(
+            "own_name",
+            "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+        );
+        own_name.config.target.schema = "marts".to_string();
+        own_name.config.target.table = "orders".to_string();
         let models = vec![
             make_model("orders", "SELECT 1 AS id"),
             inlined,
@@ -2159,6 +2176,7 @@ mod tests {
                 "local",
                 "WITH orders AS (SELECT 1 AS id) SELECT id FROM orders",
             ),
+            own_name,
         ];
         let dialects = TargetDialects::uniform(OperandTarget::Targets {
             dialects: vec![OperandDialect::Snowflake],
@@ -2168,7 +2186,10 @@ mod tests {
             Project::from_models_for_targets(models, &Default::default(), &dialects).unwrap();
         let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
         assert!(graph.model_schema("orders").unwrap().downstream.is_empty());
-        assert_eq!(graph.possible_readers("orders"), ["nested", "top"]);
+        assert_eq!(
+            graph.possible_readers("orders"),
+            ["nested", "own_name", "top"]
+        );
         assert_eq!(graph.possible_readers("Inlined"), ["nested_ephemeral"]);
         assert!(graph.possible_readers("top").is_empty());
     }

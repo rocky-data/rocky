@@ -600,10 +600,20 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
                 rocky_sql::lineage_complete::lineage_is_provably_complete(&m.sql, dialect)
                     .then(|| rocky_sql::lineage::extract_lineage_with(&m.sql, dialect).ok())
                     .flatten();
+            let possible_reads = compiled
+                .semantic_graph
+                .model_schema(&m.config.name)
+                .map(|schema| &schema.possible_reads);
+            let is_guess = |p: &String| possible_reads.is_some_and(|reads| reads.contains(p));
             let mut firm: Vec<String> = Vec::new();
             let mut catalog_table: Vec<String> = Vec::new();
             for read in lineage.into_iter().flat_map(|l| l.source_tables) {
                 match producers.resolve(&m.config.name, &read.name) {
+                    // A bare name the compile did not bind stays a guess, or a
+                    // binding dropped to break a cycle (`D013`) fails the plan.
+                    ReadResolution::Edges(models) if !read.name.contains('.') => {
+                        firm.extend(models.into_iter().filter(|p| !is_guess(p)));
+                    }
                     ReadResolution::Edges(models) => firm.extend(models),
                     ReadResolution::CatalogTable {
                         schema_edge,
@@ -617,11 +627,9 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
             }
             firm.retain(|p| *p != m.config.name);
             catalog_table.retain(|p| *p != m.config.name && !firm.contains(p));
-            let possible: Vec<String> = compiled
-                .semantic_graph
-                .model_schema(&m.config.name)
+            let possible: Vec<String> = possible_reads
                 .into_iter()
-                .flat_map(|schema| &schema.possible_reads)
+                .flatten()
                 .filter(|p| !firm.contains(p) && !catalog_table.contains(p))
                 .cloned()
                 .collect();
@@ -1325,6 +1333,64 @@ mod tests {
             assert_eq!(
                 blast_radius_of(&compiled, writer),
                 Some((reader.clone(), reader))
+            );
+        }
+    }
+
+    /// #3385: a binding the compile drops to break a cycle (`D013`) counts,
+    /// and its edge is left out of the order instead of failing the plan.
+    #[test]
+    fn a_dropped_binding_counts_and_does_not_fail_the_plan() {
+        let target = |table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{table}\"\n")
+        };
+        let after_b = format!("depends_on = [\"b\"]\n{}", target("a_tbl"));
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT 1 AS id", &after_b),
+            ("b", "SELECT id FROM a_tbl", &target("b")),
+        ]);
+        assert!(compiled.diagnostics.iter().any(|d| &*d.code == "D013"));
+        let reader = vec!["b".to_string()];
+        assert_eq!(
+            blast_radius_of(&compiled, "a"),
+            Some((reader.clone(), reader))
+        );
+        for seed in ["a", "b"] {
+            let order = order(&compiled, seed);
+            assert_eq!(order.layers, vec![vec!["b"], vec!["a"]], "{seed}");
+            assert_eq!(
+                order.skipped,
+                vec![("b".to_string(), "a".to_string())],
+                "{seed}"
+            );
+        }
+    }
+
+    /// #3385: a read of the reader's own table name may reach another model
+    /// that writes that name in another schema.
+    #[test]
+    fn blast_radius_includes_a_reader_whose_own_table_has_the_name() {
+        let target = |schema: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"orders\"\n")
+        };
+        for sql in [
+            "SELECT status FROM orders",
+            "SELECT status FROM (SELECT status FROM orders) AS o",
+        ] {
+            let (_dir, compiled) = compile_models(&[
+                ("orders", "SELECT 1 AS status", &target("staging")),
+                ("mart_orders", sql, &target("marts")),
+            ]);
+            let reader = vec!["mart_orders".to_string()];
+            assert_eq!(
+                blast_radius_of(&compiled, "orders"),
+                Some((reader.clone(), reader)),
+                "{sql}"
+            );
+            assert_eq!(
+                order(&compiled, "orders").layers,
+                vec![vec!["orders"], vec!["mart_orders"]],
+                "{sql}"
             );
         }
     }
