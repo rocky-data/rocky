@@ -526,6 +526,20 @@ impl ClickHouseTableOptions {
 mod tests {
     use super::*;
 
+    /// Redshift folds a bare name to lower case. The quoted name must be folded
+    /// too, or it misses the column when identifiers are case-sensitive.
+    #[test]
+    fn redshift_key_names_fold_to_lower_case() {
+        let opts = RedshiftTableOptions {
+            dist_key: Some("Customer_ID".into()),
+            sort_key: vec!["Order_Date".into()],
+            ..Default::default()
+        };
+        let clause = opts.to_sql().expect("valid options");
+        assert!(clause.contains("DISTKEY (\"customer_id\")"), "{clause}");
+        assert!(clause.contains("SORTKEY (\"order_date\")"), "{clause}");
+    }
+
     #[test]
     fn redshift_options_render() {
         let opts = RedshiftTableOptions {
