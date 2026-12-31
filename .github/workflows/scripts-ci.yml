@@ -25,6 +25,7 @@ on:
       - ".github/workflows/changelog-gate.yml"
       - ".github/workflows/attribution-gate.yml"
       - ".github/workflows/attribution-comment-gate.yml"
+      - ".github/workflows/merge-checks.yml"
       - ".git-hooks/commit-msg"
       - ".github/PULL_REQUEST_TEMPLATE.md"
       # The install-sh-fallback test runs this script, so a PR that edits
@@ -41,6 +42,7 @@ on:
       - ".github/workflows/changelog-gate.yml"
       - ".github/workflows/attribution-gate.yml"
       - ".github/workflows/attribution-comment-gate.yml"
+      - ".github/workflows/merge-checks.yml"
       - ".git-hooks/commit-msg"
       - ".github/PULL_REQUEST_TEMPLATE.md"
       - "engine/install.sh"
@@ -59,6 +61,19 @@ jobs:
           persist-credentials: false
       - name: Test the automatic review's script
         run: python3 -m unittest discover -s scripts/red_team
+
+  merge-checks-selftest:
+    name: Merge checks self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the table of results, each hold reason and the output rules
+        # merge-checks.yml runs only the copy on main, so a pull request's own
+        # copy is tested here. No network: GitHub is replaced by a fake.
+        run: python3 -m unittest discover -s scripts/merge_checks
 
   soak-verdict-selftest:
     name: Soak-verdict self-test

@@ -218,12 +218,13 @@ CI is path-filtered. The paths your PR touches decide which workflows run. Every
 | `integrations/dagster/**` | `dagster-ci.yml` | pytest and ruff |
 | `editors/vscode/**` | `vscode-ci.yml` | compile, vitest unit tests, the electron integration tests, eslint |
 | `docs/**` | `docs-build.yml` | an Astro build of the docs site |
-| `scripts/**` | `scripts-ci.yml` | shellcheck, and a self-test of the soak-verdict script |
+| `scripts/**` | `scripts-ci.yml` | shellcheck, and the self-tests of the soak-verdict, automatic review and merge check scripts |
 | `.agents/skills/**` or `.claude/skills/**` (root, `engine/`, `editors/vscode/`) | `skills-mirror-drift.yml` | diffs each `.agents/skills` tree against its `.claude/skills` twin and fails unless every pair is byte-identical |
 | `engine/**`, `schemas/**`, `justfile`, `examples/playground/pocs/**`, or a generated binding | `codegen-drift.yml` | re-runs `just codegen` and `just regen-fixtures`, then fails on any diff |
 | `examples/playground/pocs/**` | `poc-counts-drift.yml` | recounts the POCs and fails on any diff |
 | every PR to `main` | `attribution-gate.yml` | fails if the PR title, body or a commit message carries an agent attribution line, an agent session trailer, an agent session link or a local path, or if a commit author or committer is an agent identity (a squash merge would credit it as a co-author on `main`). One exception: the PR body may end with the exact footer of Claude Code's cloud |
 | every issue, comment and review, plus every 6 hours | `attribution-comment-gate.yml` | fails if the posted text carries the same lines, links or paths. One exception: the body of an issue or a PR may end with the exact footer of Claude Code's cloud. It cannot stop the post. A per-post run fails in the Actions tab; the 6-hourly sweep of recent posts notifies the maintainer. Fix the post by editing it |
+| every open PR to `main`, after a comment by the maintainer, a push to `main` or a timer | `merge-checks.yml` | reports `Review verdict` and `Held for the maintainer` on the head commit. Both are report-only and always neutral |
 | `engine/evals/**` or `engine/crates/rocky-mcp/**` | `engine-evals.yml` | the eval harness self-test and the structured-error contract |
 | the recipe-manifest surface (`rocky-verify`, `recipe_identity.rs`, `history.rs`, `examples/audit-sample/**`) | `manifest-conformance.yml` | builds `rocky` and `rocky-verify`, then runs the conformance script |
 
@@ -235,6 +236,62 @@ The table covers the common cases. Each workflow in `.github/workflows/` holds i
 - The credential-containment policy checks run on every PR.
 
 Benchmarks run only on a PR labelled `perf` (`engine-bench.yml`). Coverage, the dependency audit, and a POC smoke run happen weekly (`engine-weekly.yml`).
+
+### Maintainer: the merge checks
+
+`merge-checks.yml` writes two check runs on the head commit of each open PR to `main`. They are report-only: the title says what each one would do, and neither blocks a merge.
+
+| Check | Would pass when |
+|---|---|
+| `Review verdict` | the newest review record is CLEAN and covers the head |
+| `Held for the maintainer` | nothing in the PR needs the maintainer |
+
+A review record is a PR comment by the maintainer's account. Its first two lines have exactly this form:
+
+```
+Verdict: CLEAN · ruling: none
+Head <the full SHA, 40 lower-case characters>
+Reviewer: ...
+```
+
+- The verdict is `CLEAN`, `CLEAN with nits` or `BLOCK`.
+- The ruling is `none`, or one or more kinds such as `behaviour, public-api`. A kind is lower-case letters, digits and hyphens.
+- After the `Head` line comes a blank line, a `Reviewer:` line, a `Rests on:` line or the end.
+
+How comments are read:
+
+- **Rest of a record:** it is not read, with two exceptions. A kind after `ruling:` counts. A second line that starts with the word "verdict" makes the record unclear. Quoted lines do not count.
+- **Unclear record:** any other comment by the maintainer that has "verdict" with a `:` or a dash within 40 characters, or a line that starts with `ruling:`, or a kind after `ruling:`. Quoted text counts here. The check waits until a newer proper record.
+- **Ordinary comment:** all others. They do nothing, also with the word BLOCK. To stop a PR, post a record with `Verdict: BLOCK`, or add a label that holds.
+- **Order:** the time of the last edit counts, so an edited record becomes the newest. In the same second, the stricter one counts.
+- **Kinds:** a kind after `ruling:` in any comment by the maintainer holds the PR, also in another form and after a newer record without one. The maintainer then merges.
+- **Reviews:** a review made with GitHub's review feature is not a record. One case counts: `Review verdict` would block while the maintainer's last review requests changes and is not dismissed.
+
+A record covers the head when it names it. It also covers the head when the commit it names, merged with the PR's point of `main`, gives the same files. `engine/CHANGELOG.md` is left out while later commits only add lines to it and none of them starts with `## `.
+
+The results:
+
+- With no covering record, `Review verdict` waits.
+- A Dependabot PR without a record gets "not decided: not reviewed" and is held.
+- A PR is held when it changes a held path (all of `scripts/`, `docs/scripts/` and `.github/` are) or a release version, or marks a breaking change in its title. It is also held when it comes from another account or a fork, shares its head with another open PR, or has the label `blocked-decision` or `needs-hugo`. An issue that it closes holds it with the same labels. `decide()` and the lists in `scripts/merge_checks/merge_checks.py` have every reason.
+- A read that fails holds the PR, and the note names the read. The run ends green with a warning. When a result cannot be written, the old one stays until the next run.
+
+When a result refreshes:
+
+| At once | At the next run of the timer |
+|---|---|
+| the maintainer's PR comment is created, edited or deleted | a new or reopened PR, a new commit |
+| a push to `main` | a label on the PR |
+| a label that holds, on an issue | an edited title or body |
+| `gh workflow run merge-checks.yml -f pr=<number>` | a GitHub review |
+
+"At once" means after the run in progress. The timer is set to every 10 minutes. GitHub can start it late or skip it. After a change in the right column, start the workflow by hand.
+
+One run works at a time and one waits. GitHub drops a waiting run when a newer one arrives. So a run for one PR also takes every PR updated in the last 30 minutes.
+
+To see both results without writing them, run `python3 -I scripts/merge_checks/merge_checks.py --pr <number>`.
+
+`MODE` in `merge-checks.yml` stays `report`. The script refuses to run with `enforce`, because that mode is not built yet. Do not require these checks in a ruleset before then: GitHub accepts a neutral result as a pass.
 
 ### Maintainer: approve CI for a first-time fork contributor
 
