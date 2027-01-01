@@ -25,7 +25,7 @@ def facts(**changes):
     return {
         "unread": [], "paths": ["docs/a.md"], "links": [], "changed_files": 1, "release": False, "author": mc.OWNER_ID, "head_repo": mc.REPO,
         "base": "main", "same_head": "", "labels": set(), "waiting_issues": set(), "breaking": False,
-        "word": "CLEAN", "sha": HEAD, "covers": True, "misplaced": False, "ruling": False, "changes_requested": False, **changes,
+        "word": "CLEAN", "sha": HEAD, "covers": True, "blocked": [], "misplaced": False, "ruling": False, "changes_requested": False, **changes,
     }  # fmt: skip
 
 
@@ -46,7 +46,7 @@ class Table(unittest.TestCase):
         """Both pass only for a clean covering record without a kind, and nothing that holds."""
         count = passed = 0
         holds = [{}, {"labels": {"blocked-decision"}}, {"labels": {"needs-hugo"}}, {"author": mc.DEPENDABOT_ID}, {"author": 1}, {"author": None}, {"head_repo": "x/rocky"},
-                 {"head_repo": None}, {"release": True}, {"release": None}, {"paths": [".github/x"]}, {"paths": []}, {"paths": None}, {"links": ["a"]}, {"misplaced": True}, {"changed_files": 3000}, {"base": "dev"},
+                 {"head_repo": None}, {"release": True}, {"release": None}, {"paths": [".github/x"]}, {"paths": []}, {"paths": None}, {"links": ["a"]}, {"misplaced": True}, {"blocked": [None]}, {"changed_files": 3000}, {"base": "dev"},
                  {"same_head": "x"}, {"breaking": True}, {"waiting_issues": {7}}, {"unread": ["the comments"]}, {"changes_requested": True}]  # fmt: skip
         for word, covering, ruling, hold in itertools.product(("CLEAN", "BLOCK", None), (True, False, None), (True, False), holds):
             count += 1
@@ -167,10 +167,20 @@ class Records(unittest.TestCase):
 
     def test_every_blocked_commit_is_listed(self):
         texts = record("BLOCK", head=OTHER), record("BLOCK"), record("BLOCK"), "Verdict: BLOCK", record()
-        self.assertEqual(mc.read_records(list(map(comment, texts)))["blocked"], [HEAD, OTHER])
+        self.assertEqual(mc.read_records(list(map(comment, texts)))["blocked"], [None, HEAD, OTHER])
         for later in ("The earlier verdict: CLEAN missed this.", "Verdict stands until the crash is fixed."):  # an unclear text never ends a BLOCK
             self.assertEqual(mc.read_records([comment(record("BLOCK", rest=f"\n\n{later}")), comment(record(), 2)])["blocked"], [HEAD])
-        self.assertEqual(mc.read_records([comment(record(rest="\n\nThe earlier verdict: BLOCK is fixed."))])["blocked"], [])
+        for text in (record(rest="\n\nThe earlier verdict: BLOCK is fixed."), record(rest="\n\nVerdict: BLOCK"), "> " + record("BLOCK"), "The verdict: BLOCK of " + HEAD + " is fixed.", "This is a BLOCK."):
+            self.assertEqual(mc.read_records([comment(text)])["blocked"], [], text)
+
+    def test_a_slip_in_the_form_never_ends_a_block(self):
+        good = record("BLOCK")
+        for text in (good + " ", good + "\nIt crashes.", "**Verdict: BLOCK**\nHead `" + HEAD + "`", "## " + good, "Note.\n\n" + good, "  " + good, good.replace("\u00b7", "-"), good.replace(" \u00b7 ruling: none", ""),
+                     good.replace("Verdict: BLOCK", "verdict: blocked"), record("BLOCK with nits"), record("BLOCK", head=HEAD.upper()), good.replace("Head ", "Head: "), "```\n" + good + "\n```", "- " + good):  # fmt: skip
+            with self.subTest(text=text):
+                self.assertEqual(mc.read_records([comment(text), comment(record(), 2)])["blocked"], [HEAD])
+        for text in (record("BLOCK", head=HEAD[:12]), "Verdict: BLOCK", record("BLOCK", head=HEAD + "a")):
+            self.assertEqual(mc.read_records([comment(text), comment(record(), 2)])["blocked"], [None], text)
 
     def test_two_in_the_same_second(self):
         clean, block, odd = record(), record("BLOCK"), "Verdict: later"
@@ -632,6 +642,11 @@ class WholeRun(Scratch):
         self.pr["head"]["sha"] = line
         self.comments = [self.block(line), comment(record(head=blocked), 2)]
         self.assertEqual(self.evaluate(), ("would block", "would pass"))
+        # A slip in the form of the BLOCK. Without a readable commit it holds until the comment is corrected.
+        self.comments[0] = comment(f"**Verdict: BLOCK**\nHead {line}\nIt crashes.")
+        self.assertEqual(self.evaluate(), ("would block", "would pass"))
+        self.comments[0] = comment(f"Verdict: BLOCK\nHead {line[:9]}")
+        self.assert_held("a review that blocks names no commit")
         # The same change on an older main is no fix.
         self.pr["head"]["sha"] = blocked
         self.comments = [self.block(updated), comment(record(head=blocked), 2)]

@@ -68,6 +68,8 @@ NAMED_KIND = re.compile(
     re.I,
 )
 SECOND_VERDICT = re.compile(r"\bverdict[\W_]{1,10}(?:clean|block)\b", re.I)  # anywhere in a line
+LOOSE_BLOCK = re.compile(r"[\W\d_]*verdict[\W_]*block", re.I)  # the start of a line
+ANY_SHA = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", re.I)
 VERDICT_LIKE = re.compile(r"verdict.{0,40}?[:\u2013\u2014-]", re.I | re.S)
 SAFE_PATH = re.compile(r"[\w./+-]{1,200}", re.A)
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -85,28 +87,33 @@ class Missing(Unread):
 
 
 def parse_record(body):
-    """One comment as {word, sha, ruling, blocks}, or None for an ordinary comment.
+    """One comment as {word, sha, ruling, blocks, blocked}, or None for an ordinary comment.
 
     `word` is CLEAN, BLOCK or None. None is an unclear record: a verdict in another form, or a second verdict beside
-    a proper one. It counts as the newest record, so the check waits. `blocks` is True for a proper BLOCK, also with a second verdict
-    later in its text: that never ends the BLOCK. `ruling` is True when the comment names a kind,
+    a proper one. It counts as the newest record, so the check waits. `blocks` is True when the first verdict line says BLOCK, in any
+    form: a slip in the form, or a second verdict later, never ends a BLOCK. `blocked` is the commit that it names, or
+    None. `ruling` is True when the comment names a kind,
     in any form: a record in an older form still holds the pull request.
     """
     body = (body or "").replace("\r\n", "\n")
     match = RECORD.match(body)
     ruling = bool(NAMED_KIND.search(body))
     lines = [MARKUP.sub("", line) for line in body.split("\n")]
+    first = next((line for line in lines if VERDICT_LINE.match(line) and not line.lstrip().startswith(">")), "")
+    blocks, named = bool(LOOSE_BLOCK.match(first)), ANY_SHA.search(body)
+    block = {"blocks": blocks, "blocked": named[0].lower() if blocks and named else None}
     if match:
         # Quoted lines are the words of another text. A line in a code block or an HTML comment counts.
         second = any(VERDICT_LINE.match(line) or SECOND_VERDICT.search(line) for line in lines[1:] if not line.lstrip().startswith(">"))
-        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling, "blocks": match[1] == "BLOCK"}
+        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling, **block}
     if ruling or VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
-        return {"word": None, "sha": None, "ruling": ruling, "blocks": False}
+        return {"word": None, "sha": None, "ruling": ruling, **block}
     return None
 
 
 def read_records(comments):
-    """The newest review record, the commits that any record blocks, and whether any record names a ruling kind. Only the
+    """The newest review record, the commits that any record blocks (None for a BLOCK without a readable commit), and
+    whether any record names a ruling kind. Only the
     maintainer's comments count. An edit makes a record newer only when it does not say CLEAN: an edit must never let an
     old CLEAN win over a later BLOCK."""
     records = [(c["created_at" if record["word"] == "CLEAN" else "updated_at"], record)
@@ -114,7 +121,7 @@ def read_records(comments):
     # Two in the same second: the stricter one counts.
     _, last = max(records, key=lambda r: (r[0], ["CLEAN", None, "BLOCK"].index(r[1]["word"])), default=(None, {"word": None, "sha": None}))
     return {"word": last["word"], "sha": last["sha"], "ruling": any(record["ruling"] for _, record in records),
-            "blocked": sorted({record["sha"] for _, record in records if record["blocks"]})}  # fmt: skip
+            "blocked": sorted({record["blocked"] for _, record in records if record["blocks"]}, key=str)}  # fmt: skip
 
 
 def keeps_lines(before, after):
@@ -180,6 +187,8 @@ def decide(facts):
         holds.append(facts["same_head"])
     holds += [f"has the label {name}" for name in sorted(HOLD_LABELS & facts["labels"])]
     holds += [f"closes #{n}, which has a label that holds" for n in sorted(facts["waiting_issues"])]
+    if None in facts["blocked"]:
+        holds.append("a review that blocks names no commit with its full SHA: correct that comment")
     if facts["misplaced"]:
         holds.append("the merge would put a changelog entry under a released version: update the branch and move the entry")
     if facts["ruling"]:
@@ -466,7 +475,7 @@ def gather(pr, rows):
         # with the commit that the CLEAN names too: a changelog line after both is no fix.
         if facts["word"] == "CLEAN" and facts["covers"]:
             facts["covers"] = None  # until each BLOCK is compared
-            facts["word"] = "BLOCK" if any([same_change(main, commit, sha) for sha in facts["blocked"] for commit in {head, facts["sha"]}]) else "CLEAN"
+            facts["word"] = "BLOCK" if any([same_change(main, commit, sha) for sha in facts["blocked"] if sha for commit in {head, facts["sha"]}]) else "CLEAN"
             facts["covers"] = True
 
     def changelog():
