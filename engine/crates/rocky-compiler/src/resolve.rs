@@ -408,6 +408,8 @@ pub fn derived_model_edges(models: &[Model], dialects: &TargetDialects) -> Vec<(
 pub struct BareReadIndex<'a> {
     /// Ephemeral models, by exact name. A bare read of the name is inlined.
     ephemeral: HashSet<&'a str>,
+    /// The same models, by folded name.
+    ephemeral_by_fold: HashMap<String, Vec<&'a str>>,
     /// Models that write a table, by folded target table.
     by_table: HashMap<String, Vec<&'a Model>>,
     /// Models that write a table, by exact name. Used only to report `D012`.
@@ -423,6 +425,7 @@ impl<'a> BareReadIndex<'a> {
     pub fn new(models: &'a [Model], dialects: &'a TargetDialects) -> Self {
         let mut index = BareReadIndex {
             ephemeral: HashSet::new(),
+            ephemeral_by_fold: HashMap::new(),
             by_table: HashMap::new(),
             by_name: HashMap::new(),
             dialects,
@@ -433,6 +436,11 @@ impl<'a> BareReadIndex<'a> {
                 rocky_core::models::StrategyConfig::Ephemeral
             ) {
                 index.ephemeral.insert(m.config.name.as_str());
+                index
+                    .ephemeral_by_fold
+                    .entry(fold_identifier(&m.config.name))
+                    .or_default()
+                    .push(m.config.name.as_str());
             } else {
                 index
                     .by_table
@@ -488,11 +496,11 @@ impl<'a> BareReadIndex<'a> {
     /// read that may be a `WITH` name or a table: its spelling is not kept at
     /// every depth, so [`Self::bind`]'s exact match can miss one.
     pub(crate) fn ephemerals_like(&self, read: &str) -> impl Iterator<Item = &'a str> {
-        let folded = fold_identifier(read);
-        self.ephemeral
-            .iter()
+        self.ephemeral_by_fold
+            .get(&fold_identifier(read))
+            .into_iter()
+            .flatten()
             .copied()
-            .filter(move |name| fold_identifier(name) == folded)
     }
 }
 

@@ -600,19 +600,22 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
                 rocky_sql::lineage_complete::lineage_is_provably_complete(&m.sql, dialect)
                     .then(|| rocky_sql::lineage::extract_lineage_with(&m.sql, dialect).ok())
                     .flatten();
-            let possible_reads = compiled
-                .semantic_graph
-                .model_schema(&m.config.name)
-                .map(|schema| &schema.possible_reads);
-            let is_guess = |p: &String| possible_reads.is_some_and(|reads| reads.contains(p));
+            let schema = compiled.semantic_graph.model_schema(&m.config.name);
+            // A bare name the compile did not bind to this producer. It stays a
+            // guess: as a firm edge it could fail the plan on a cycle.
+            let bound = |p: &String| schema.is_none_or(|s| s.upstream.contains(p));
+            let mut possible: BTreeSet<String> = schema
+                .into_iter()
+                .flat_map(|s| s.possible_reads.iter().cloned())
+                .collect();
             let mut firm: Vec<String> = Vec::new();
             let mut catalog_table: Vec<String> = Vec::new();
             for read in lineage.into_iter().flat_map(|l| l.source_tables) {
                 match producers.resolve(&m.config.name, &read.name) {
-                    // A bare name the compile did not bind stays a guess, or a
-                    // binding dropped to break a cycle (`D013`) fails the plan.
                     ReadResolution::Edges(models) if !read.name.contains('.') => {
-                        firm.extend(models.into_iter().filter(|p| !is_guess(p)));
+                        let (sure, guessed): (Vec<_>, Vec<_>) = models.into_iter().partition(bound);
+                        firm.extend(sure);
+                        possible.extend(guessed);
                     }
                     ReadResolution::Edges(models) => firm.extend(models),
                     ReadResolution::CatalogTable {
@@ -627,12 +630,9 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
             }
             firm.retain(|p| *p != m.config.name);
             catalog_table.retain(|p| *p != m.config.name && !firm.contains(p));
-            let possible: Vec<String> = possible_reads
-                .into_iter()
-                .flatten()
-                .filter(|p| !firm.contains(p) && !catalog_table.contains(p))
-                .cloned()
-                .collect();
+            possible
+                .retain(|p| *p != m.config.name && !firm.contains(p) && !catalog_table.contains(p));
+            let possible: Vec<String> = possible.into_iter().collect();
             let any = !(firm.is_empty() && catalog_table.is_empty() && possible.is_empty());
             any.then(|| ReaderEdges {
                 reader: m.config.name.clone(),
@@ -658,8 +658,7 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
 /// Scope mirrors containment's documented guarantee: readers whose read sets
 /// cannot be fully enumerated (CTEs, sub-queries — `lineage_is_provably_
 /// complete` rejects them) are best-effort out; declare the dependency with
-/// `ref()` for the hard guarantee. [`ReaderEdges::possible`] needs no pass
-/// here: [`blast_radius_of`] already follows those readers.
+/// `ref()` for the hard guarantee.
 fn extend_with_physical_readers(
     closure: &mut BTreeSet<String>,
     compiled: &CompileResult,
@@ -674,7 +673,11 @@ fn extend_with_physical_readers(
             if closure.contains(reader) {
                 continue;
             }
-            let mut read_producers = edges.firm.iter().chain(&edges.catalog_table);
+            let mut read_producers = edges
+                .firm
+                .iter()
+                .chain(&edges.catalog_table)
+                .chain(&edges.possible);
             if read_producers.any(|p| closure.contains(p)) {
                 closure.insert(reader.clone());
                 if let Some((_, transitive)) = blast_radius_of(compiled, reader) {
@@ -1399,6 +1402,42 @@ mod tests {
             assert_eq!(
                 order.skipped,
                 vec![("reader".to_string(), "fct".to_string())]
+            );
+        }
+    }
+
+    /// #3385: a known default schema settles which writer a bare name reaches,
+    /// so the other one counts no reader. Its edge can still close a cycle, and
+    /// that does not fail the plan.
+    #[test]
+    fn a_known_default_schema_limits_the_count() {
+        use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+
+        let target = |schema: &str, table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"{table}\"\n")
+        };
+        for orders_schema in ["main", "staging"] {
+            let mut dialects = TargetDialects::uniform(OperandTarget::Targets {
+                dialects: vec![OperandDialect::DuckDb],
+                unruled: Vec::new(),
+            });
+            dialects.set_default_schema("main");
+            let (_dir, compiled) = compile_models_on(
+                &[
+                    ("orders", "SELECT 1 AS id", &target(orders_schema, "orders")),
+                    ("reader", "SELECT id FROM orders", &target("s", "reader")),
+                    ("fct", "SELECT id FROM reader", &target("marts", "orders")),
+                ],
+                dialects,
+            );
+            let of = |model: &str| blast_radius_of(&compiled, model).unwrap().0;
+            assert_eq!(of("orders"), ["reader"], "{orders_schema}");
+            assert!(of("fct").is_empty(), "{orders_schema}");
+            let order = order(&compiled, "orders");
+            assert_eq!(
+                order.layers,
+                vec![vec!["orders"], vec!["reader"], vec!["fct"]],
+                "{orders_schema}"
             );
         }
     }
