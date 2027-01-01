@@ -1389,11 +1389,11 @@ scope = { tags = { layer = "bronze" } }
 effect = "allow"
 "#;
 
-    /// #3385: on Snowflake `"orders"` beside a `WITH` name `orders` is the
-    /// table or the `WITH` name, depending on a session setting. The reader
-    /// counts, so the ceiling asks for a review, as it does with no `WITH`.
-    #[test]
-    fn a_read_that_may_be_a_with_name_counts_against_the_ceiling() {
+    /// What `rocky policy check` answers for `orders` under a rule that allows
+    /// no downstream model, in `seeded -> orders -> mart -> leaf`, where `mart`
+    /// is the SQL `mart`: the count and the effect. `strategy` is the sidecar
+    /// text that sets the strategy of `orders`.
+    fn check_orders_read_by(strategy: &str, mart: &str) -> (Option<u64>, PolicyEffect) {
         const RULE: &str = r#"
 [adapter]
 type = "snowflake"
@@ -1415,55 +1415,58 @@ capability = "schema_change.additive"
 scope = { models = ["orders"], max_downstreams = 0 }
 effect = "allow"
 "#;
-        let check = |mart: &str| {
-            let (dir, config) = config_with(RULE);
-            let models = dir.path().join("models");
-            fs::create_dir_all(&models).unwrap();
-            for (name, sql) in [
-                ("seeded", "SELECT 1 AS id, 2 AS status"),
-                ("orders", "SELECT id, status FROM seeded"),
-                ("mart", mart),
-                ("leaf", "SELECT status FROM mart"),
-            ] {
-                fs::write(models.join(format!("{name}.sql")), sql).unwrap();
-                fs::write(
-                    models.join(format!("{name}.toml")),
-                    format!(
-                        "name = \"{name}\"\n[target]\ncatalog = \"w\"\nschema = \"s\"\n\
-                         table = \"{name}\"\n"
-                    ),
-                )
-                .unwrap();
-            }
-            let out = compute_policy_check(
-                &config,
-                &models,
-                PolicyPrincipal::Agent,
-                PolicyCapability::SchemaChangeAdditive,
-                "orders",
-            )
-            .unwrap();
-            // The gate of `rocky apply` and `rocky run` counts the same.
-            let dialects = crate::commands::compile::target_dialects_at(&config);
-            let gate = crate::commands::apply::model_attributes(
-                &models,
-                None,
-                &dialects,
-                &Default::default(),
-            )
-            .unwrap();
-            assert_eq!(
-                gate["orders"].reachable_downstreams,
-                out.model_attributes.reachable_downstreams
-            );
-            // One plain read further up, the guess still counts.
-            assert_eq!(
-                gate["seeded"].reachable_downstreams,
-                out.model_attributes.reachable_downstreams.map(|n| n + 1)
-            );
-            (out.model_attributes.reachable_downstreams, out.effect)
-        };
 
+        let (dir, config) = config_with(RULE);
+        let models = dir.path().join("models");
+        fs::create_dir_all(&models).unwrap();
+        for (name, sql) in [
+            ("seeded", "SELECT 1 AS id, 2 AS status"),
+            ("orders", "SELECT id, status FROM seeded"),
+            ("mart", mart),
+            ("leaf", "SELECT status FROM mart"),
+        ] {
+            fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            let strategy = if name == "orders" { strategy } else { "" };
+            fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n{strategy}[target]\ncatalog = \"w\"\nschema = \"s\"\n\
+                     table = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let out = compute_policy_check(
+            &config,
+            &models,
+            PolicyPrincipal::Agent,
+            PolicyCapability::SchemaChangeAdditive,
+            "orders",
+        )
+        .unwrap();
+        // The gate of `rocky apply` and `rocky run` counts the same.
+        let dialects = crate::commands::compile::target_dialects_at(&config);
+        let gate =
+            crate::commands::apply::model_attributes(&models, None, &dialects, &Default::default())
+                .unwrap();
+        assert_eq!(
+            gate["orders"].reachable_downstreams,
+            out.model_attributes.reachable_downstreams
+        );
+        // One plain read further up, the guess still counts.
+        assert_eq!(
+            gate["seeded"].reachable_downstreams,
+            out.model_attributes.reachable_downstreams.map(|n| n + 1)
+        );
+        (out.model_attributes.reachable_downstreams, out.effect)
+    }
+
+    /// #3385: on Snowflake `"orders"` beside a `WITH` name `orders` is the
+    /// table or the `WITH` name, depending on a session setting. The reader
+    /// counts, so the ceiling asks for a review, as it does with no `WITH`.
+    #[test]
+    fn a_read_that_may_be_a_with_name_counts_against_the_ceiling() {
+        let check = |mart: &str| check_orders_read_by("", mart);
         let review = (Some(2), PolicyEffect::RequireReview);
         assert_eq!(check("SELECT status FROM \"orders\""), review);
         assert_eq!(
@@ -1475,6 +1478,46 @@ effect = "allow"
             check("WITH orders AS (SELECT 1 AS status) SELECT status FROM orders"),
             (Some(0), PolicyEffect::Allow)
         );
+    }
+
+    /// #3387: a read counts wherever the query has it.
+    #[test]
+    fn a_read_in_any_place_counts_against_the_ceiling() {
+        let review = (Some(2), PolicyEffect::RequireReview);
+        for mart in [
+            "SELECT * FROM orders PIVOT (SUM(id) FOR status IN (1, 2))",
+            "SELECT * FROM orders UNPIVOT (v FOR k IN (id, status))",
+            "WITH x(status) AS (VALUES (0) UNION ALL SELECT status FROM orders) \
+             SELECT status FROM x",
+            "SELECT 1 AS status LIMIT (SELECT id FROM orders)",
+            "SELECT 1 AS status LIMIT 1 OFFSET (SELECT id FROM orders)",
+            "WITH x(status) AS (VALUES ((SELECT id FROM orders))) SELECT status FROM x",
+            "SELECT DISTINCT ON ((SELECT id FROM orders)) 1 AS status",
+            "SELECT SUM(a) OVER w AS status FROM raw.t \
+             WINDOW w AS (PARTITION BY (SELECT id FROM orders))",
+            "SELECT f.value AS status FROM TABLE(FLATTEN(input => (SELECT id FROM orders))) AS f",
+            "SELECT status FROM IDENTIFIER('orders')",
+            "SELECT status FROM IDENTIFIER('ORDERS')",
+        ] {
+            assert_eq!(check_orders_read_by("", mart), review, "{mart}");
+        }
+
+        let ephemeral = "[strategy]\ntype = \"ephemeral\"\n";
+        for mart in ["SELECT status FROM orders", "SELECT status FROM \"orders\""] {
+            assert_eq!(check_orders_read_by(ephemeral, mart), review, "{mart}");
+        }
+
+        // Neither names the model's table.
+        for mart in [
+            "WITH orders AS (SELECT 1 AS status) SELECT 1 AS status LIMIT (SELECT status FROM orders)",
+            "SELECT status FROM raw.t WHERE kind = 'orders'",
+        ] {
+            assert_eq!(
+                check_orders_read_by("", mart),
+                (Some(0), PolicyEffect::Allow),
+                "{mart}"
+            );
+        }
     }
 
     /// `rocky policy check` compiles first and requires the target model

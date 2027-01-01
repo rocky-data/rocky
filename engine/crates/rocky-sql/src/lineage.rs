@@ -15,6 +15,7 @@ use sqlparser::ast::{
 
 use crate::dialect::ParseDialect;
 use crate::dot_calls::expand_dot_calls;
+use crate::lineage_complete::possible_read_set;
 use crate::with_names::{NameRule, NameRules, WithNames, WithRead, same_name as same_ident};
 
 /// How a column value is transformed from source to target.
@@ -732,6 +733,16 @@ pub struct LineageResult {
     /// dependency. It must not close a cycle or raise an error.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsure_sources: Vec<String>,
+    /// Names the statement may read that no list above has, sorted (#3387): a
+    /// read in a place the extractor does not walk, such as inside `PIVOT` or
+    /// in a sub-query in `LIMIT`, and a table named in a string, such as
+    /// `IDENTIFIER('orders')`.
+    ///
+    /// For a count of what a change reaches, never for a dependency: a name
+    /// here derives no edge and raises no error. Filled by [`extract_lineage`]
+    /// for the whole statement, not for the queries nested in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlisted_sources: Vec<String>,
     /// Row-selection edges: columns used as join keys, filters, group keys or
     /// window keys. Additive to [`Self::columns`], which stays value-only.
     /// See [`RowSelectionLineage`] for coverage.
@@ -780,6 +791,7 @@ impl LineageResult {
             unresolved_projections: 0,
             nested_sources: Vec::new(),
             unsure_sources: Vec::new(),
+            unlisted_sources: Vec::new(),
             row_selection: Vec::new(),
             lineage_gaps: None,
             column_origins: Vec::new(),
@@ -1108,10 +1120,33 @@ pub fn extract_lineage_with(sql: &str, dialect: ParseDialect) -> Result<LineageR
                 gaps.insert(LineageGap::UnresolvedProjection);
             }
             result.lineage_gaps = Some(gaps.into_iter().collect());
+            result.unlisted_sources = unlisted_sources(query, &result, dialect.with_names);
             Ok(result)
         }
         _ => Err("lineage extraction only supports SELECT statements".to_string()),
     }
+}
+
+/// See [`LineageResult::unlisted_sources`]. `result` is the lineage of `query`.
+fn unlisted_sources(query: &Query, result: &LineageResult, rules: NameRules) -> Vec<String> {
+    let reads = possible_read_set(query, rules);
+    let listed = |name: &String| {
+        result.nested_sources.contains(name)
+            || result
+                .source_tables
+                .iter()
+                .any(|t| t.binding == TableBinding::Physical && t.name == *name)
+    };
+    let mut names: Vec<String> = reads.tables.into_iter().filter(|n| !listed(n)).collect();
+    names.extend(
+        reads
+            .unsure
+            .into_iter()
+            .filter(|n| !result.unsure_sources.contains(&n.to_lowercase())),
+    );
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Where a query sits in the statement, for [`query_gaps`]. Only the
@@ -2591,6 +2626,7 @@ fn extract_set_expr_lineage(
                 unresolved_projections,
                 nested_sources: Vec::new(),
                 unsure_sources: Vec::new(),
+                unlisted_sources: Vec::new(),
                 row_selection,
                 lineage_gaps: None,
                 column_origins: Vec::new(),
