@@ -85,10 +85,11 @@ class Missing(Unread):
 
 
 def parse_record(body):
-    """One comment as {word, sha, ruling}, or None for an ordinary comment.
+    """One comment as {word, sha, ruling, blocks}, or None for an ordinary comment.
 
     `word` is CLEAN, BLOCK or None. None is an unclear record: a verdict in another form, or a second verdict beside
-    a proper one. It counts as the newest record, so the check waits. `ruling` is True when the comment names a kind,
+    a proper one. It counts as the newest record, so the check waits. `blocks` is True for a proper BLOCK, also with a second verdict
+    later in its text: that never ends the BLOCK. `ruling` is True when the comment names a kind,
     in any form: a record in an older form still holds the pull request.
     """
     body = (body or "").replace("\r\n", "\n")
@@ -98,9 +99,9 @@ def parse_record(body):
     if match:
         # Quoted lines are the words of another text. A line in a code block or an HTML comment counts.
         second = any(VERDICT_LINE.match(line) or SECOND_VERDICT.search(line) for line in lines[1:] if not line.lstrip().startswith(">"))
-        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling}
+        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling, "blocks": match[1] == "BLOCK"}
     if ruling or VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
-        return {"word": None, "sha": None, "ruling": ruling}
+        return {"word": None, "sha": None, "ruling": ruling, "blocks": False}
     return None
 
 
@@ -113,7 +114,7 @@ def read_records(comments):
     # Two in the same second: the stricter one counts.
     _, last = max(records, key=lambda r: (r[0], ["CLEAN", None, "BLOCK"].index(r[1]["word"])), default=(None, {"word": None, "sha": None}))
     return {"word": last["word"], "sha": last["sha"], "ruling": any(record["ruling"] for _, record in records),
-            "blocked": sorted({record["sha"] for _, record in records if record["word"] == "BLOCK"})}  # fmt: skip
+            "blocked": sorted({record["sha"] for _, record in records if record["blocks"]})}  # fmt: skip
 
 
 def keeps_lines(before, after):
@@ -336,12 +337,12 @@ def merged(one, other, what):
     return tree, set(conflicts)
 
 
-def same_place(start, head, reviewed, what, aside=frozenset({CHANGELOG})):
+def same_place(start, head, reviewed, what, exact=False):
     """True when a clean merge of `start`, the point of main that the head has, into the reviewed commit gives the files
-    of the head, except for the files in `aside`. changelog_grew() judges the changelog."""
+    of the head, changelog aside. `exact`: the changelog counts too, unless the merge has a conflict in it."""
     tree, conflicts = merged(reviewed, start, what)
     differ = git("diff", "--name-only", "-z", "--no-renames", tree, head, what=what).decode("utf-8", "replace").split("\0")
-    return conflicts | set(differ) - {""} <= aside
+    return conflicts | set(differ) - {""} <= (conflicts & {CHANGELOG} if exact else {CHANGELOG})
 
 
 def covers(main, head, reviewed, exact=False):
@@ -356,7 +357,7 @@ def covers(main, head, reviewed, exact=False):
     if base == reviewed or merge_base(start, reviewed, what) != base:
         return False
     if exact:
-        return same_place(start, head, reviewed, what, frozenset())
+        return same_place(start, head, reviewed, what, exact=True)
     return same_place(start, head, reviewed, what) and changelog_grew(main, head, reviewed, what)
 
 

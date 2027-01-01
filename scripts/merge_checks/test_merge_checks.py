@@ -168,6 +168,9 @@ class Records(unittest.TestCase):
     def test_every_blocked_commit_is_listed(self):
         texts = record("BLOCK", head=OTHER), record("BLOCK"), record("BLOCK"), "Verdict: BLOCK", record()
         self.assertEqual(mc.read_records(list(map(comment, texts)))["blocked"], [HEAD, OTHER])
+        for later in ("The earlier verdict: CLEAN missed this.", "Verdict stands until the crash is fixed."):  # an unclear text never ends a BLOCK
+            self.assertEqual(mc.read_records([comment(record("BLOCK", rest=f"\n\n{later}")), comment(record(), 2)])["blocked"], [HEAD])
+        self.assertEqual(mc.read_records([comment(record(rest="\n\nThe earlier verdict: BLOCK is fixed."))])["blocked"], [])
 
     def test_two_in_the_same_second(self):
         clean, block, odd = record(), record("BLOCK"), "Verdict: later"
@@ -635,6 +638,17 @@ class WholeRun(Scratch):
         self.assertEqual(self.evaluate(), ("would block", "would pass"))
         self.comments.insert(0, self.block("c" * 40))  # it cannot be fetched
         self.assert_held("could not read the reviewed commit", self.WAITING)
+
+    def test_a_conflict_in_the_changelog_ends_no_block(self):
+        """Two pull requests add an entry at the same place, and the update keeps both. The code is as it was."""
+        blocked = self.commit({mc.CHANGELOG: "old\nmine\n"})
+        self.move_main({mc.CHANGELOG: "old\ntheirs\n"})
+        for files, want in (({}, "would block"), (self.edit(20, "fixed"), "would pass")):
+            self.sh("reset", "-q", "--hard", blocked)
+            self.sh("merge", "-q", "main", check=False)
+            self.review(self.commit({mc.CHANGELOG: "old\ntheirs\nmine\n", **files}))
+            self.comments = [self.block(blocked), comment(record(head=self.pr["head"]["sha"]), 2)]
+            self.assertEqual(self.evaluate(), (want, "would pass"))
 
     def test_a_merge_that_misplaces_an_entry(self):
         """Main is released after the branch was made, and nobody updates the branch."""
