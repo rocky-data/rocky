@@ -658,7 +658,8 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
 /// Scope mirrors containment's documented guarantee: readers whose read sets
 /// cannot be fully enumerated (CTEs, sub-queries — `lineage_is_provably_
 /// complete` rejects them) are best-effort out; declare the dependency with
-/// `ref()` for the hard guarantee.
+/// `ref()` for the hard guarantee. That limit is for the `firm` and
+/// `catalog_table` reads. A [`ReaderEdges::possible`] read joins for any model.
 fn extend_with_physical_readers(
     closure: &mut BTreeSet<String>,
     compiled: &CompileResult,
