@@ -260,20 +260,21 @@ Reviewer: ...
 
 How comments are read:
 
-- **Rest of a record:** it is not read, with two exceptions. A kind after `ruling:` counts. A second line that starts with the word "verdict" makes the record unclear. Quoted lines do not count.
+- **Rest of a record:** it is not read, with two exceptions. A kind after `ruling:` counts, also in a quoted line. A second line that starts with the word "verdict", or that has "verdict" followed by CLEAN or BLOCK, makes the record unclear. Quoted lines do not count for that.
 - **Unclear record:** any other comment by the maintainer that has "verdict" with a `:` or a dash within 40 characters, or a line that starts with `ruling:`, or a kind after `ruling:`. Quoted text counts here. The check waits until a newer proper record.
 - **Ordinary comment:** all others. They do nothing, also with the word BLOCK. To stop a PR, post a record with `Verdict: BLOCK`, or add a label that holds.
-- **Order:** the time of the last edit counts, so an edited record becomes the newest. In the same second, the stricter one counts.
-- **Kinds:** a kind after `ruling:` in any comment by the maintainer holds the PR, also in another form and after a newer record without one. The maintainer then merges.
+- **Order:** the time of posting counts. An edit of an old record does not make it the newest. In the same second, the stricter one counts.
+- **Two reviews of one commit:** a BLOCK for the head, or for the commit that the newest record names, counts over a CLEAN. Push a fix, or correct the record that is wrong.
+- **Kinds:** a kind after `ruling:` in any comment by the maintainer holds the PR, also in another form, on the next line, in a quote, and after a newer record without one. The maintainer then merges. If a fix made the kind wrong, edit the record that names it.
 - **Reviews:** a review made with GitHub's review feature is not a record. One case counts: `Review verdict` would block while the maintainer's last review requests changes and is not dismissed.
 
-A record covers the head when it names it. It also covers the head when the commit it names, merged with the PR's point of `main`, gives the same files. `engine/CHANGELOG.md` is left out while later commits only add lines to it and none of them starts with `## `.
+A record covers the head when it names it. It also covers the head when the commit it names, merged with the PR's point of `main`, gives the same files. `engine/CHANGELOG.md` is left out while later commits only add lines to it and none of them starts with `## `. An entry that a merge of `main` leaves under a released version ends the cover: move it back under `[Unreleased]`.
 
 The results:
 
 - With no covering record, `Review verdict` waits.
 - A Dependabot PR without a record gets "not decided: not reviewed" and is held.
-- A PR is held when it changes a held path (all of `scripts/`, `docs/scripts/` and `.github/` are) or a release version, or marks a breaking change in its title. It is also held when it comes from another account or a fork, shares its head with another open PR, or has the label `blocked-decision` or `needs-hugo`. An issue that it closes holds it with the same labels. `decide()` and the lists in `scripts/merge_checks/merge_checks.py` have every reason.
+- A PR is held when it changes a held path (all of `scripts/`, `docs/scripts/` and `.github/` are) or a release version, or marks a breaking change in its title. It is also held when it adds or changes a symbolic link or a submodule, comes from another account or a fork, shares its head with another open PR, or has the label `blocked-decision` or `needs-hugo`. An issue that it closes holds it with the same labels. `decide()` and the lists in `scripts/merge_checks/merge_checks.py` have every reason.
 - A read that fails holds the PR, and the note names the read. The run ends green with a warning. When a result cannot be written, the old one stays until the next run.
 
 When a result refreshes:
@@ -285,7 +286,7 @@ When a result refreshes:
 | a label that holds, on an issue | an edited title or body |
 | `gh workflow run merge-checks.yml -f pr=<number>` | a GitHub review |
 
-"At once" means after the run in progress. The timer is set to every 10 minutes. GitHub can start it late or skip it. After a change in the right column, start the workflow by hand.
+"At once" means after the run in progress. The timer is set to every 10 minutes. GitHub skips most of these runs: on the first day it ran twice in 15 hours. After a change in the right column, start the workflow by hand.
 
 One run works at a time and one waits. GitHub drops a waiting run when a newer one arrives. So a run for one PR also takes every PR updated in the last 30 minutes.
 

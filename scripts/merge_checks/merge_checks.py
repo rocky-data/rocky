@@ -59,8 +59,15 @@ RECORD = re.compile(rf"Verdict: (CLEAN|BLOCK|CLEAN with nits) \u00b7 ruling: (no
 MARKUP = re.compile(r"\[x\]|</?\w[^<>]*>", re.I)  # a ticked task and an HTML tag: markup that holds letters
 VERDICT_LINE = re.compile(r"[\W\d_]*verdict", re.I)
 RULING_LINE = re.compile(r"[\W\d_]*ruling[*_`]*:", re.I)
-# A kind on the same line as `ruling:`, in any form. Reading one too many only holds the pull request.
-NAMED_KIND = re.compile(r"\bruling[*_`]*:[ \t*_`]*(?:none[ \t*_`]*,[ \t*_`]*)?(?!none\b)\w", re.I)
+# A kind after `ruling:`, in any form. Reading one too many only holds the pull request. On the same line any word is
+# one, also after `none,`. After a line break, or after `none` and another separator, only a known kind is.
+GAP, WRAP = r"[ \t*_`]*", r"[ \t*_`>-]*(?:\n[ \t*_`>-]*)?"
+NAMED_KIND = re.compile(
+    rf"\bruling[*_`]*:(?:{GAP}(?:none{GAP},{GAP})?(?!none\b)\w"
+    rf"|{WRAP}(?:none{WRAP}(?:[,;/+&|]|\b(?:and|plus|but)\b){WRAP})?(?:behaviou?r|schema|persisted|security|public-api)\b)",
+    re.I,
+)
+SECOND_VERDICT = re.compile(r"\bverdict[\W_]{1,10}(?:clean|block)", re.I)  # anywhere in a line
 VERDICT_LIKE = re.compile(r"verdict.{0,40}?[:\u2013\u2014-]", re.I | re.S)
 SAFE_PATH = re.compile(r"[\w./+-]{1,200}", re.A)
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -90,18 +97,25 @@ def parse_record(body):
     lines = [MARKUP.sub("", line) for line in body.split("\n")]
     if match:
         # Quoted lines are the words of another text. A line in a code block or an HTML comment counts.
-        second = any(VERDICT_LINE.match(line) for line in lines[1:] if not line.lstrip().startswith(">"))
+        second = any(VERDICT_LINE.match(line) or SECOND_VERDICT.search(line) for line in lines[1:] if not line.lstrip().startswith(">"))
         return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling}
     if ruling or VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
         return {"word": None, "sha": None, "ruling": ruling}
     return None
 
 
-def read_records(comments):
-    """The newest review record, and whether any record names a ruling kind. Only the maintainer's comments count."""
-    records = [(c["updated_at"], record) for c in comments if account(c) == OWNER_ID and (record := parse_record(c["body"]))]
+def read_records(comments, head):
+    """The review record that counts, and whether any record names a ruling kind. Only the maintainer's comments count.
+
+    The newest one counts, by the time it was posted: an edit of an old record does not make it the newest. But a BLOCK
+    for the head, or for the commit that the newest one names, counts over a CLEAN: two reviewers can disagree.
+    """
+    records = [(c["created_at"], record) for c in comments if account(c) == OWNER_ID and (record := parse_record(c["body"]))]
     # Two in the same second: the stricter one counts.
     _, last = max(records, key=lambda r: (r[0], ["CLEAN", None, "BLOCK"].index(r[1]["word"])), default=(None, {"word": None, "sha": None}))
+    if last["word"] == "CLEAN":
+        blocks = [record for _, record in records if record["word"] == "BLOCK" and record["sha"] in (head, last["sha"])]
+        last = max(blocks, key=lambda record: record["sha"] == head, default=last)
     return {"word": last["word"], "sha": last["sha"], "ruling": any(record["ruling"] for _, record in records)}
 
 
@@ -152,6 +166,8 @@ def decide(facts):
     holds += [f"changes {show(p)}" for p in held[:5]]
     if len(held) > 5:
         holds.append(f"changes {len(held) - 5} more held paths")
+    if facts["links"]:  # it can put a held folder or file in place under a path that is not held
+        holds.append(f"{show(facts['links'][0])} is a symbolic link or a submodule")
     if facts["release"] is not False:
         holds.append("a release" if facts["release"] else "cannot tell if it is a release")
     if facts["author"] != OWNER_ID:
@@ -258,18 +274,42 @@ def merge_base(main, sha, what):
 
 def changelog_grew(main, head, reviewed, what):
     """True when engine/CHANGELOG.md is a regular file that keeps every line the reviewed change added to it, the head
-    removes no more lines of main than the reviewed change did, and no release heading came after the review. Blank
-    lines do not count."""
+    removes no more lines of main than the reviewed change did, and no release heading came after the review. An entry
+    that was under `## [Unreleased]` must still be there: a merge of main after a release can leave it under the
+    released version. Blank lines do not count."""
     def change(sha):
         diff = git(*DIFF, "--no-renames", "--text", merge_base(main, sha, what), sha, "--", f":(top,literal){CHANGELOG}", what=what)
-        lines = diff.partition(b"\n@@ ")[2].split(b"\n")[1:]
-        return bool(diff), *([x[1:] for x in lines if x.startswith(sign) and x[1:].strip()] for sign in (b"+", b"-"))
-    (before, added, removed), (after, added_now, removed_now) = change(reviewed), change(head)
+        hunks = diff.partition(b"\n@@ ")[2]
+        lines = (b"@@ " + hunks).split(b"\n") if hunks else []
+        added, removed, number = [], [], 0  # `added`: (line number in the new file, text)
+        for line in lines:
+            if line.startswith(b"@@ "):
+                number = int(re.match(rb"@@ -\S+ \+(\d+)", line)[1])
+            elif line.startswith(b"+"):
+                added.append((number, line[1:]))
+                number += 1
+            elif line.startswith(b"-") and line[1:].strip():
+                removed.append(line[1:])
+        return bool(diff), [(n, text) for n, text in added if text.strip()], removed
+
+    def released(added, text):
+        """The added lines that are in the section of a released version."""
+        section, found, wanted = b"", [], {n for n, _ in added}
+        for n, line in enumerate(text.split(b"\n"), 1):
+            section = line.lower() if line.startswith(b"## ") else section
+            if n in wanted and section and not section.startswith(b"## [unreleased]"):
+                found.append(line)
+        return found
+    (before, placed, removed), (after, placed_now, removed_now) = change(reviewed), change(head)
     if not before and not after:
         return True
     if not git("ls-tree", head, "--", CHANGELOG, what=what).startswith(b"100644 blob "):
         return False
     text = git("cat-file", "blob", f"{head}:{CHANGELOG}", what=what)
+    old = git("cat-file", "blob", f"{reviewed}:{CHANGELOG}", what=what) if placed else b""
+    if released(placed_now, text) != released(placed, old):
+        return False
+    added, added_now = ([line for _, line in lines] for lines in (placed, placed_now))
     headings, headings_now = ([line for line in lines if line.startswith(b"## ")] for lines in (added, added_now))
     return removed == removed_now and headings == headings_now and keeps_lines(added, text.split(b"\n"))
 
@@ -349,7 +389,7 @@ def gather(pr, rows):
     `rows`: the open pull requests."""
     head, number, author, others = pr["head"]["sha"], pr["number"], account(pr), twins(pr, rows)
     facts = {
-        "unread": [], "paths": None, "changed_files": 0, "release": None, "breaking": "!:" in (pr["title"] or ""), "author": author,
+        "unread": [], "paths": None, "links": [], "changed_files": 0, "release": None, "breaking": "!:" in (pr["title"] or ""), "author": author,
         "head_repo": (pr["head"]["repo"] or {}).get("full_name"), "base": pr["base"]["ref"], "labels": label_names(pr), "waiting_issues": set(),
         "same_head": "" if not others else "another open pull request has the same head" if all(map(from_here, others)) else "an open pull request from a fork has the same head",
         "word": None, "sha": None, "covers": None, "ruling": False, "changes_requested": False,
@@ -371,7 +411,7 @@ def gather(pr, rows):
         comments = read_all(f"issues/{number}/comments?", "the comments")
         if links and len(comments) < links["comments"]:
             raise Unread("the comments")
-        facts.update(read_records(comments))
+        facts.update(read_records(comments, head))
 
     def files():
         nonlocal messages, main
@@ -381,8 +421,10 @@ def gather(pr, rows):
         fetch(head, what)
         start = merge_base(tip, head, what)
         # Without rename detection, a renamed file shows its old and its new path.
-        names = git("diff", "--name-only", "-z", "--no-renames", start, head, what=what)
-        paths = [p.decode("utf-8", "replace") for p in names.split(b"\0") if p]
+        # Each file gives two parts: `:<old mode> <new mode> <old blob> <new blob> <status>` and its path.
+        parts = git("diff", "--raw", "-z", "--no-renames", start, head, what=what).decode("utf-8", "replace").split("\0")[:-1]
+        paths = parts[1::2]
+        facts["links"] = [path for entry, path in zip(parts[::2], paths) if entry.split()[1] in ("120000", "160000")]
         patches = {p: git(*DIFF, "--no-renames", "--text", start, head, "--", f":(top,literal){p}", what="a release manifest").decode("utf-8", "replace")
                    for p in paths if MANIFEST.match(p)}  # fmt: skip
         messages = git("log", "--format=%B", f"{start}..{head}", what="the commit messages").decode("utf-8", "replace")
