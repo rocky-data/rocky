@@ -617,11 +617,22 @@ class WholeRun(Scratch):
         entry = self.commit({mc.CHANGELOG: "old\n\nentry\n"})
         self.sh("reset", "-q", "--hard", updated)
         fixed = self.commit(self.edit(20, "fixed"))
-        for head, clean, want in ((blocked, blocked, "would block"), (updated, updated, "would block"), (updated, blocked, "would block"), (entry, entry, "would pass"), (fixed, fixed, "would pass")):
+        self.sh("reset", "-q", "--hard", blocked)
+        line = self.commit({mc.CHANGELOG: "old\n\nentry\n"})
+        more = self.commit({mc.CHANGELOG: "old\n\nentry\nmore\n"})
+        for head, clean, want in ((line, blocked, "would block"), (more, line, "would pass"), (blocked, blocked, "would block"), (updated, updated, "would block"), (updated, blocked, "would block"), (entry, entry, "would pass"), (fixed, fixed, "would pass")):
             with self.subTest(head=head, clean=clean):
                 self.pr["head"]["sha"] = head
                 self.comments = [self.block(blocked), comment(record(head=clean), 2)]
                 self.assertEqual(self.evaluate(), (want, "would pass"))
+        # A BLOCK for the head, about its new changelog line, and a late CLEAN for the commit before it.
+        self.pr["head"]["sha"] = line
+        self.comments = [self.block(line), comment(record(head=blocked), 2)]
+        self.assertEqual(self.evaluate(), ("would block", "would pass"))
+        # The same change on an older main is no fix.
+        self.pr["head"]["sha"] = blocked
+        self.comments = [self.block(updated), comment(record(head=blocked), 2)]
+        self.assertEqual(self.evaluate(), ("would block", "would pass"))
         self.comments.insert(0, self.block("c" * 40))  # it cannot be fetched
         self.assert_held("could not read the reviewed commit", self.WAITING)
 

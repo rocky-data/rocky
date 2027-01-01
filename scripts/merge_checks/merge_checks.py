@@ -360,6 +360,11 @@ def covers(main, head, reviewed, exact=False):
     return same_place(start, head, reviewed, what) and changelog_grew(main, head, reviewed, what)
 
 
+def same_change(main, one, other):
+    """True when two commits hold the same change, each on its own point of main. Every file counts, the changelog too."""
+    return covers(main, one, other, exact=True) or covers(main, other, one, exact=True)
+
+
 # ---- facts from GitHub ----
 
 
@@ -456,10 +461,11 @@ def gather(pr, rows):
         if main is None:
             raise Unread("the commits to compare")
         facts["covers"] = covers(main, head, facts["sha"])
-        # Two reviewers can disagree: a BLOCK stands until the change is fixed, also when a CLEAN is newer.
+        # Two reviewers can disagree: a BLOCK stands until the change is fixed, also when a CLEAN is newer. It is compared
+        # with the commit that the CLEAN names too: a changelog line after both is no fix.
         if facts["word"] == "CLEAN" and facts["covers"]:
             facts["covers"] = None  # until each BLOCK is compared
-            facts["word"] = "BLOCK" if any([covers(main, head, sha, exact=True) for sha in facts["blocked"]]) else "CLEAN"
+            facts["word"] = "BLOCK" if any([same_change(main, commit, sha) for sha in facts["blocked"] for commit in {head, facts["sha"]}]) else "CLEAN"
             facts["covers"] = True
 
     def changelog():
