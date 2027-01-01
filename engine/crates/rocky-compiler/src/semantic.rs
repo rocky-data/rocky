@@ -147,7 +147,8 @@ pub struct ModelSchema {
     pub reads: Option<HashMap<String, ReadTarget>>,
     /// Models a read of this model may reach although [`Self::reads`] does
     /// not bind it to them (#3059): an ambiguous or unsure read, a binding
-    /// dropped to break a cycle (`D013`), or a qualified read that several
+    /// dropped to break a cycle (`D013`), a name that another model writes
+    /// too, in another schema (#3385), or a qualified read that several
     /// upstream models write. Not serialized.
     #[serde(skip)]
     pub possible_reads: HashSet<String>,
@@ -427,6 +428,10 @@ pub struct SemanticGraph {
     /// model's name never lists as that model's consumers.
     #[serde(skip, default)]
     edges_by_source_table: HashMap<String, Vec<usize>>,
+    /// The inverse of [`ModelSchema::possible_reads`], each list sorted. Built
+    /// from `models`; not serialized. See [`SemanticGraph::possible_readers`].
+    #[serde(skip, default)]
+    possible_readers: HashMap<String, Vec<String>>,
     /// The project's user-defined functions (`functions/`). Carried on the
     /// graph so the type checker, which already receives the graph, can type
     /// UDF calls. Empty unless set via [`SemanticGraph::set_functions`];
@@ -456,6 +461,7 @@ impl SemanticGraph {
             edge_by_target_column: HashMap::new(),
             edges_by_source_model: HashMap::new(),
             edges_by_source_table: HashMap::new(),
+            possible_readers: HashMap::new(),
             functions: Arc::default(),
             default_schema: None,
             row_selection_edges: Vec::new(),
@@ -501,7 +507,20 @@ impl SemanticGraph {
             .collect()
     }
 
-    /// Rebuild the derived edge indices from `self.edges`.
+    /// Models that may read the output of `model` although no DAG edge says so
+    /// ([`ModelSchema::possible_reads`]), sorted (#3385). A model can also be
+    /// in [`ModelSchema::downstream`].
+    ///
+    /// A count of what a change to `model` reaches must include them: a guess
+    /// left out of it reads as "nothing is affected". Empty for a graph read
+    /// back from JSON, which does not carry the possible reads.
+    #[must_use]
+    pub fn possible_readers(&self, model: &str) -> &[String] {
+        self.possible_readers.get(model).map_or(&[], Vec::as_slice)
+    }
+
+    /// Rebuild the derived edge indices from `self.edges`, and
+    /// [`Self::possible_readers`] from `self.models`.
     ///
     /// Call this after any mutation to `edges` or after loading from a
     /// deserialized form (the index maps are `#[serde(skip)]`).
@@ -535,6 +554,19 @@ impl SemanticGraph {
                 ))
                 .or_insert(idx);
         }
+        let mut possible_readers: HashMap<String, Vec<String>> = HashMap::new();
+        for (reader, schema) in &self.models {
+            for producer in &schema.possible_reads {
+                possible_readers
+                    .entry(producer.clone())
+                    .or_default()
+                    .push(reader.clone());
+            }
+        }
+        for readers in possible_readers.values_mut() {
+            readers.sort();
+        }
+        self.possible_readers = possible_readers;
         self.edges_by_target_model = by_target_model;
         self.edges_by_source_model = by_source_model;
         self.edges_by_source_table = by_source_table;
@@ -593,7 +625,8 @@ impl SemanticGraph {
     /// a binding no read can reach is `false`. A model no read names, such as a `depends_on` entry that
     /// only orders the run, is `true` only when Rocky does not know all the
     /// reader reads ([`ModelSchema::lineage_is_incomplete`]). A read spelled
-    /// with `model`'s name that reaches another table stays `false`.
+    /// with `model`'s name that Rocky knows reaches another table stays
+    /// `false`.
     ///
     /// Surfaces that list what a model reads (LSP hover, quick fixes, AI
     /// prompts) filter the reader's upstream models with this.
@@ -1169,8 +1202,31 @@ pub fn build_semantic_graph(
         // Whether a bare read spelled `read` can reach `m`'s table at all.
         let can_reach =
             |m: &str, read: &str| default_schema.as_ref().is_none_or(|d| d.spells(m, read));
+        // The other models the search path may choose (#3385). A known default
+        // schema settles it: only its writers are reached.
+        let others = |read: &str, binding: &crate::resolve::BareBinding| {
+            bare_reads
+                .other_writers(read, model, binding)
+                .into_iter()
+                .filter(|m| {
+                    can_reach(m, read)
+                        && default_schema
+                            .as_ref()
+                            .is_none_or(|d| d.writers.contains(*m))
+                })
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
         for name in unsure {
-            match bare_reads.bind(name, model) {
+            possible_reads.extend(
+                bare_reads
+                    .ephemerals_like(name)
+                    .filter(|m| *m != model_name && can_reach(m, name))
+                    .map(str::to_string),
+            );
+            let binding = bare_reads.bind(name, model);
+            possible_reads.extend(others(name, &binding));
+            match binding {
                 crate::resolve::BareBinding::Model(m) => {
                     if can_reach(&m, name) {
                         possible_reads.insert(m);
@@ -1191,6 +1247,7 @@ pub fn build_semantic_graph(
             .filter(|name| !name.contains('.'))
             .map(|name| {
                 let binding = bare_reads.bind(name, model);
+                possible_reads.extend(others(name, &binding));
                 match &binding {
                     crate::resolve::BareBinding::Model(m)
                         if !reader_upstream.contains(m) && can_reach(m, name) =>
@@ -2091,6 +2148,59 @@ mod tests {
                 .unwrap()
                 .lineage_is_incomplete()
         );
+    }
+
+    /// #3385: a reader the graph has no edge for is still listed as a possible
+    /// one, at any depth of the query, for a table and for an ephemeral model.
+    #[test]
+    fn possible_readers_lists_a_read_that_may_be_a_with_name() {
+        use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+
+        let mut inlined = make_model("Inlined", "SELECT 1 AS id");
+        inlined.config.strategy = StrategyConfig::Ephemeral;
+        let mut own_name = make_model(
+            "own_name",
+            "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+        );
+        own_name.config.target.schema = "marts".to_string();
+        own_name.config.target.table = "orders".to_string();
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            inlined,
+            make_model(
+                "top",
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+            ),
+            make_model(
+                "nested",
+                "SELECT id FROM raw.t WHERE id IN \
+                 (WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\")",
+            ),
+            make_model(
+                "nested_ephemeral",
+                "SELECT id FROM raw.t WHERE id IN \
+                 (WITH \"inlined\" AS (SELECT 1 AS id) SELECT id FROM Inlined)",
+            ),
+            make_model(
+                "local",
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM orders",
+            ),
+            own_name,
+        ];
+        let dialects = TargetDialects::uniform(OperandTarget::Targets {
+            dialects: vec![OperandDialect::Snowflake],
+            unruled: Vec::new(),
+        });
+        let project =
+            Project::from_models_for_targets(models, &Default::default(), &dialects).unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        assert!(graph.model_schema("orders").unwrap().downstream.is_empty());
+        assert_eq!(
+            graph.possible_readers("orders"),
+            ["nested", "own_name", "top"]
+        );
+        assert_eq!(graph.possible_readers("Inlined"), ["nested_ephemeral"]);
+        assert!(graph.possible_readers("top").is_empty());
     }
 
     /// #3061: a model's own name is its own table only when it writes a

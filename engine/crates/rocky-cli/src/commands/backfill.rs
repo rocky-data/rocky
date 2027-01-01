@@ -320,8 +320,8 @@ pub(crate) async fn run_backfill_in(
         .collect();
     warnings.extend(skipped.iter().map(|(reader, producer)| {
         format!(
-            "'{reader}' may read '{producer}' (a two-part read as catalog.table), but ordering \
-             '{reader}' after it would close a cycle, so the plan's order leaves that edge out"
+            "'{reader}' may read '{producer}', but ordering '{reader}' after it would close a \
+             cycle, so the plan's order leaves that edge out"
         )
     }));
 
@@ -572,9 +572,15 @@ struct ReaderEdges {
     /// may be wrong. [`order_closure`] leaves one out when it closes a cycle,
     /// as the run's containment ordering does (#2824).
     catalog_table: Vec<String>,
+    /// Reached only by a read Rocky cannot bind, such as one that may be a
+    /// `WITH` name or a table (`ModelSchema::possible_reads`, #3385). The
+    /// weakest guess: placed after `catalog_table`, and left out of the order
+    /// when it closes a cycle.
+    possible: Vec<String>,
 }
 
-/// The [`ReaderEdges`] of every model whose read set is provably enumerable —
+/// The [`ReaderEdges`] of every model that has any. `firm` and `catalog_table`
+/// are filled only for a model whose read set is provably enumerable; they are
 /// the `physical ∪ bare` half of the containment plane's edge set, resolved
 /// against the produced-target index. Ref-declared dependencies are NOT
 /// included (the semantic graph already carries them).
@@ -590,14 +596,27 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
                 .project
                 .target_dialects
                 .parse_dialect(&m.config.name);
-            if !rocky_sql::lineage_complete::lineage_is_provably_complete(&m.sql, dialect) {
-                return None;
-            }
-            let lineage = rocky_sql::lineage::extract_lineage_with(&m.sql, dialect).ok()?;
+            let lineage =
+                rocky_sql::lineage_complete::lineage_is_provably_complete(&m.sql, dialect)
+                    .then(|| rocky_sql::lineage::extract_lineage_with(&m.sql, dialect).ok())
+                    .flatten();
+            let schema = compiled.semantic_graph.model_schema(&m.config.name);
+            // A bare name the compile did not bind to this producer. It stays a
+            // guess: as a firm edge it could fail the plan on a cycle.
+            let bound = |p: &String| schema.is_none_or(|s| s.upstream.contains(p));
+            let mut possible: BTreeSet<String> = schema
+                .into_iter()
+                .flat_map(|s| s.possible_reads.iter().cloned())
+                .collect();
             let mut firm: Vec<String> = Vec::new();
             let mut catalog_table: Vec<String> = Vec::new();
-            for read in lineage.source_tables {
+            for read in lineage.into_iter().flat_map(|l| l.source_tables) {
                 match producers.resolve(&m.config.name, &read.name) {
+                    ReadResolution::Edges(models) if !read.name.contains('.') => {
+                        let (sure, guessed): (Vec<_>, Vec<_>) = models.into_iter().partition(bound);
+                        firm.extend(sure);
+                        possible.extend(guessed);
+                    }
                     ReadResolution::Edges(models) => firm.extend(models),
                     ReadResolution::CatalogTable {
                         schema_edge,
@@ -611,10 +630,15 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
             }
             firm.retain(|p| *p != m.config.name);
             catalog_table.retain(|p| *p != m.config.name && !firm.contains(p));
-            (!firm.is_empty() || !catalog_table.is_empty()).then(|| ReaderEdges {
+            possible
+                .retain(|p| *p != m.config.name && !firm.contains(p) && !catalog_table.contains(p));
+            let possible: Vec<String> = possible.into_iter().collect();
+            let any = !(firm.is_empty() && catalog_table.is_empty() && possible.is_empty());
+            any.then(|| ReaderEdges {
                 reader: m.config.name.clone(),
                 firm,
                 catalog_table,
+                possible,
             })
         })
         .collect()
@@ -634,7 +658,8 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
 /// Scope mirrors containment's documented guarantee: readers whose read sets
 /// cannot be fully enumerated (CTEs, sub-queries — `lineage_is_provably_
 /// complete` rejects them) are best-effort out; declare the dependency with
-/// `ref()` for the hard guarantee.
+/// `ref()` for the hard guarantee. That limit is for the `firm` and
+/// `catalog_table` reads. A [`ReaderEdges::possible`] read joins for any model.
 fn extend_with_physical_readers(
     closure: &mut BTreeSet<String>,
     compiled: &CompileResult,
@@ -649,7 +674,11 @@ fn extend_with_physical_readers(
             if closure.contains(reader) {
                 continue;
             }
-            let mut read_producers = edges.firm.iter().chain(&edges.catalog_table);
+            let mut read_producers = edges
+                .firm
+                .iter()
+                .chain(&edges.catalog_table)
+                .chain(&edges.possible);
             if read_producers.any(|p| closure.contains(p)) {
                 closure.insert(reader.clone());
                 if let Some((_, transitive)) = blast_radius_of(compiled, reader) {
@@ -665,7 +694,7 @@ fn extend_with_physical_readers(
 }
 
 /// A closure's execution layers, and the `(reader, producer)`
-/// `catalog.table` edges left out of them because each would close a cycle.
+/// guessed edges left out of them because each would close a cycle.
 #[derive(Debug)]
 struct ClosureOrder {
     layers: Vec<Vec<String>>,
@@ -680,8 +709,9 @@ struct ClosureOrder {
 /// to the set), so the emitted plan and the eventual execution agree.
 ///
 /// Declared dependencies and firm reads are placed first. Each
-/// `catalog.table` edge is then added in sorted order, unless it would close a
-/// cycle. The reader stays in the closure either way.
+/// `catalog.table` edge, then each [`ReaderEdges::possible`] edge, is added in
+/// sorted order, unless it would close a cycle. Two `possible` edges between
+/// the same models are both left out. The reader stays in the closure either way.
 fn order_closure(
     closure: &BTreeSet<String>,
     dep_by_model: &HashMap<&str, &[String]>,
@@ -702,21 +732,29 @@ fn order_closure(
             (m.clone(), upstreams)
         })
         .collect();
-    let mut guesses: BTreeSet<(&str, &str)> = BTreeSet::new();
+    // The tier comes first, so the weaker guess is the one a cycle leaves out.
+    let mut guesses: BTreeSet<(u8, &str, &str)> = BTreeSet::new();
     for edges in physical_edges {
         let Some(upstreams) = depends_on.get_mut(&edges.reader) else {
             continue;
         };
         upstreams.extend(edges.firm.iter().filter(|p| closure.contains(*p)).cloned());
-        for producer in &edges.catalog_table {
-            if closure.contains(producer) {
-                guesses.insert((edges.reader.as_str(), producer.as_str()));
+        for (tier, producers) in [(0, &edges.catalog_table), (1, &edges.possible)] {
+            for producer in producers.iter().filter(|p| closure.contains(*p)) {
+                guesses.insert((tier, edges.reader.as_str(), producer.as_str()));
             }
         }
     }
     let mut skipped = Vec::new();
-    for (reader, producer) in guesses {
-        if reaches(&depends_on, producer, reader) {
+    for &(tier, reader, producer) in &guesses {
+        // Ordered already, by a declared dependency or a stronger read.
+        if reaches(&depends_on, reader, producer) {
+            continue;
+        }
+        // Two unbound reads of each other's table order neither model, as in
+        // a run: the model names must not choose.
+        let mutual = tier == 1 && guesses.contains(&(tier, producer, reader));
+        if mutual || reaches(&depends_on, producer, reader) {
             skipped.push((reader.to_string(), producer.to_string()));
         } else if let Some(upstreams) = depends_on.get_mut(reader) {
             upstreams.insert(producer.to_string());
@@ -1150,6 +1188,13 @@ mod tests {
     }
 
     fn compile_models(models: &[(&str, &str, &str)]) -> (tempfile::TempDir, CompileResult) {
+        compile_models_on(models, Default::default())
+    }
+
+    fn compile_models_on(
+        models: &[(&str, &str, &str)],
+        target_dialects: rocky_compiler::operand_check::TargetDialects,
+    ) -> (tempfile::TempDir, CompileResult) {
         use rocky_compiler::compile::{self, CompilerConfig};
 
         let dir = tempfile::TempDir::new().unwrap();
@@ -1163,6 +1208,7 @@ mod tests {
         }
         let compiled = compile::compile(&CompilerConfig {
             models_dir: dir.path().to_path_buf(),
+            target_dialects,
             ..Default::default()
         })
         .unwrap();
@@ -1225,6 +1271,236 @@ mod tests {
         let order = order(&compiled, "b");
         assert_eq!(order.layers, vec![vec!["b"], vec!["a"]]);
         assert_eq!(order.skipped, vec![("b".to_string(), "a".to_string())]);
+    }
+
+    /// #3385: on Snowflake `"orders"` beside a `WITH` name `orders` may be the
+    /// table, so its reader is rebuilt, after `orders`, as with no `WITH`.
+    #[test]
+    fn closure_includes_a_reader_that_may_read_a_with_name() {
+        use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+
+        const UNSURE: &str = "WITH orders AS (SELECT 1 AS id) SELECT status FROM \"orders\"";
+        let target = |table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{table}\"\n")
+        };
+        let snowflake = || {
+            TargetDialects::uniform(OperandTarget::Targets {
+                dialects: vec![OperandDialect::Snowflake],
+                unruled: Vec::new(),
+            })
+        };
+        for mart in ["SELECT status FROM \"orders\"", UNSURE] {
+            let (_dir, compiled) = compile_models_on(
+                &[
+                    ("orders", "SELECT 1 AS id, 2 AS status", &target("orders")),
+                    // Sorts before `orders`: only the edge puts it later.
+                    ("mart", mart, &target("mart")),
+                    ("leaf", "SELECT status FROM mart", &target("leaf")),
+                ],
+                snowflake(),
+            );
+            let order = order(&compiled, "orders");
+            assert_eq!(
+                order.layers,
+                vec![vec!["orders"], vec!["mart"], vec!["leaf"]],
+                "{mart}"
+            );
+            assert!(order.skipped.is_empty(), "{mart}");
+        }
+
+        // `orders` must run after `mart`: the guess is left out and reported.
+        let after_mart = format!("depends_on = [\"mart\"]\n{}", target("orders"));
+        let (_dir, compiled) = compile_models_on(
+            &[
+                ("orders", "SELECT 1 AS id, 2 AS status", &after_mart),
+                ("mart", UNSURE, &target("mart")),
+            ],
+            snowflake(),
+        );
+        for seed in ["orders", "mart"] {
+            let order = order(&compiled, seed);
+            assert_eq!(order.layers, vec![vec!["mart"], vec!["orders"]], "{seed}");
+            assert_eq!(
+                order.skipped,
+                vec![("mart".to_string(), "orders".to_string())],
+                "{seed}"
+            );
+        }
+    }
+
+    /// #3385: a bare name that two models write (`E056`) may read either, so
+    /// its reader counts for both.
+    #[test]
+    fn blast_radius_includes_an_ambiguous_reader_of_each_writer() {
+        let target = |schema: &str, table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"{table}\"\n")
+        };
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT 1 AS id", &target("s1", "t")),
+            ("b", "SELECT 1 AS id", &target("s2", "t")),
+            ("reader", "SELECT id FROM t", &target("s1", "reader")),
+        ]);
+        for writer in ["a", "b"] {
+            let reader = vec!["reader".to_string()];
+            assert_eq!(
+                blast_radius_of(&compiled, writer),
+                Some((reader.clone(), reader))
+            );
+        }
+    }
+
+    /// #3385: a binding the compile drops to break a cycle (`D013`) counts,
+    /// and its edge is left out of the order instead of failing the plan.
+    #[test]
+    fn a_dropped_binding_counts_and_does_not_fail_the_plan() {
+        let target = |table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{table}\"\n")
+        };
+        let after_b = format!("depends_on = [\"b\"]\n{}", target("a_tbl"));
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT 1 AS id", &after_b),
+            ("b", "SELECT id FROM a_tbl", &target("b")),
+        ]);
+        assert!(compiled.diagnostics.iter().any(|d| &*d.code == "D013"));
+        let reader = vec!["b".to_string()];
+        assert_eq!(
+            blast_radius_of(&compiled, "a"),
+            Some((reader.clone(), reader))
+        );
+        for seed in ["a", "b"] {
+            let order = order(&compiled, seed);
+            assert_eq!(order.layers, vec![vec!["b"], vec!["a"]], "{seed}");
+            assert_eq!(
+                order.skipped,
+                vec![("b".to_string(), "a".to_string())],
+                "{seed}"
+            );
+        }
+    }
+
+    /// #3385: two models write `orders`. Rocky picks the one of that name, but
+    /// the search path may choose the other, so the reader counts for both. A
+    /// `depends_on` entry does not change what the warehouse reads.
+    #[test]
+    fn blast_radius_includes_the_writer_a_name_tie_break_did_not_pick() {
+        let target = |schema: &str, table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"{table}\"\n")
+        };
+        for declared in ["", "depends_on = [\"orders\"]\n"] {
+            let reader = format!("{declared}{}", target("s", "reader"));
+            let (_dir, compiled) = compile_models(&[
+                ("orders", "SELECT 1 AS id", &target("staging", "orders")),
+                ("reader", "SELECT id FROM orders", &reader),
+                ("fct", "SELECT id FROM reader", &target("marts", "orders")),
+            ]);
+            let of_fct = blast_radius_of(&compiled, "fct").unwrap().0;
+            assert_eq!(of_fct, ["reader"], "{declared}");
+            let order = order(&compiled, "orders");
+            assert_eq!(
+                order.layers,
+                vec![vec!["orders"], vec!["reader"], vec!["fct"]]
+            );
+            assert_eq!(
+                order.skipped,
+                vec![("reader".to_string(), "fct".to_string())]
+            );
+        }
+    }
+
+    /// #3385: a known default schema settles which writer a bare name reaches,
+    /// so the other one counts no reader. Its edge can still close a cycle, and
+    /// that does not fail the plan.
+    #[test]
+    fn a_known_default_schema_limits_the_count() {
+        use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+
+        let target = |schema: &str, table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"{table}\"\n")
+        };
+        for orders_schema in ["main", "staging"] {
+            let mut dialects = TargetDialects::uniform(OperandTarget::Targets {
+                dialects: vec![OperandDialect::DuckDb],
+                unruled: Vec::new(),
+            });
+            dialects.set_default_schema("main");
+            let (_dir, compiled) = compile_models_on(
+                &[
+                    ("orders", "SELECT 1 AS id", &target(orders_schema, "orders")),
+                    ("reader", "SELECT id FROM orders", &target("s", "reader")),
+                    ("fct", "SELECT id FROM reader", &target("marts", "orders")),
+                ],
+                dialects,
+            );
+            let of = |model: &str| blast_radius_of(&compiled, model).unwrap().0;
+            assert_eq!(of("orders"), ["reader"], "{orders_schema}");
+            assert!(of("fct").is_empty(), "{orders_schema}");
+            let order = order(&compiled, "orders");
+            assert_eq!(
+                order.layers,
+                vec![vec!["orders"], vec!["reader"], vec!["fct"]],
+                "{orders_schema}"
+            );
+        }
+    }
+
+    /// #3385: two guesses that contradict each other order neither model.
+    #[test]
+    fn mutual_guesses_order_neither_model() {
+        let target = |schema: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"orders\"\n")
+        };
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT id FROM orders", &target("staging")),
+            ("b", "SELECT id FROM orders", &target("marts")),
+        ]);
+        let order = order(&compiled, "a");
+        assert_eq!(order.layers, vec![vec!["a", "b"]]);
+        assert_eq!(
+            order.skipped,
+            vec![
+                ("a".to_string(), "b".to_string()),
+                ("b".to_string(), "a".to_string())
+            ]
+        );
+
+        // A declared dependency sets the order: only the other guess is out.
+        let after_b = format!("depends_on = [\"b\"]\n{}", target("staging"));
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT id FROM orders", &after_b),
+            ("b", "SELECT id FROM orders", &target("marts")),
+        ]);
+        let order = self::order(&compiled, "a");
+        assert_eq!(order.layers, vec![vec!["b"], vec!["a"]]);
+        assert_eq!(order.skipped, vec![("b".to_string(), "a".to_string())]);
+    }
+
+    /// #3385: a read of the reader's own table name may reach another model
+    /// that writes that name in another schema.
+    #[test]
+    fn blast_radius_includes_a_reader_whose_own_table_has_the_name() {
+        let target = |schema: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"{schema}\"\ntable = \"orders\"\n")
+        };
+        for sql in [
+            "SELECT status FROM orders",
+            "SELECT status FROM (SELECT status FROM orders) AS o",
+        ] {
+            let (_dir, compiled) = compile_models(&[
+                ("orders", "SELECT 1 AS status", &target("staging")),
+                ("mart_orders", sql, &target("marts")),
+            ]);
+            let reader = vec!["mart_orders".to_string()];
+            assert_eq!(
+                blast_radius_of(&compiled, "orders"),
+                Some((reader.clone(), reader)),
+                "{sql}"
+            );
+            assert_eq!(
+                order(&compiled, "orders").layers,
+                vec![vec!["orders"], vec!["mart_orders"]],
+                "{sql}"
+            );
+        }
     }
 
     /// Ordering is dependency-first and drops out-of-closure upstreams.
