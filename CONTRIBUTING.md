@@ -263,18 +263,18 @@ How comments are read:
 - **Rest of a record:** it is not read, with two exceptions. A kind after `ruling:` counts, also in a quoted line. A second line that starts with the word "verdict", or that has "verdict" followed by CLEAN or BLOCK, makes the record unclear. Quoted lines do not count for that.
 - **Unclear record:** any other comment by the maintainer that has "verdict" with a `:` or a dash within 40 characters, or a line that starts with `ruling:`, or a kind after `ruling:`. Quoted text counts here. The check waits until a newer proper record.
 - **Ordinary comment:** all others. They do nothing, also with the word BLOCK. To stop a PR, post a record with `Verdict: BLOCK`, or add a label that holds.
-- **Order:** the time of posting counts. An edit of an old record does not make it the newest. In the same second, the stricter one counts.
-- **Two reviews of one commit:** a BLOCK for the head, or for the commit that the newest record names, counts over a CLEAN. Push a fix, or correct the record that is wrong.
-- **Kinds:** a kind after `ruling:` in any comment by the maintainer holds the PR, also in another form, on the next line, in a quote, and after a newer record without one. The maintainer then merges. If a fix made the kind wrong, edit the record that names it.
+- **Order:** the newest record counts. For a CLEAN the time of posting counts, so an edit does not make it newer. For every other record the time of the last edit counts. In the same second, the stricter one counts.
+- **Two reviews that disagree:** a BLOCK stands until a commit changes the PR, also when a newer record says CLEAN. An update from `main` is no such change. If the BLOCK was wrong, or was about the title or body alone, change its word to `CLEAN` or delete the comment.
+- **Kinds:** a kind after `ruling:` in any comment by the maintainer holds the PR, also in another form, on the next line, in a quote, and after a newer record without one. The maintainer then merges. If a fix made the kind wrong, edit the record that names it, then post a new record.
 - **Reviews:** a review made with GitHub's review feature is not a record. One case counts: `Review verdict` would block while the maintainer's last review requests changes and is not dismissed.
 
-A record covers the head when it names it. It also covers the head when the commit it names, merged with the PR's point of `main`, gives the same files. `engine/CHANGELOG.md` is left out while later commits only add lines to it and none of them starts with `## `. An entry that a merge of `main` leaves under a released version ends the cover: move it back under `[Unreleased]`.
+A record covers the head when it names it. It also covers the head when the commit it names, merged with the PR's point of `main`, gives the same files. `engine/CHANGELOG.md` is left out while later commits only add lines under `[Unreleased]` and add no heading that starts with `## `.
 
 The results:
 
 - With no covering record, `Review verdict` waits.
 - A Dependabot PR without a record gets "not decided: not reviewed" and is held.
-- A PR is held when it changes a held path (all of `scripts/`, `docs/scripts/` and `.github/` are) or a release version, or marks a breaking change in its title. It is also held when it adds or changes a symbolic link or a submodule, comes from another account or a fork, shares its head with another open PR, or has the label `blocked-decision` or `needs-hugo`. An issue that it closes holds it with the same labels. `decide()` and the lists in `scripts/merge_checks/merge_checks.py` have every reason.
+- A PR is held when it changes a held path (all of `scripts/`, `docs/scripts/` and `.github/` are) or a release version, or marks a breaking change in its title. It is also held when it adds or changes a symbolic link or a submodule, or when the merge would put a changelog entry under a released version. The same goes for a PR that comes from another account or a fork, shares its head with another open PR, or has the label `blocked-decision` or `needs-hugo`. An issue that it closes holds it with the same labels. `decide()` and the lists in `scripts/merge_checks/merge_checks.py` have every reason.
 - A read that fails holds the PR, and the note names the read. The run ends green with a warning. When a result cannot be written, the old one stays until the next run.
 
 When a result refreshes:

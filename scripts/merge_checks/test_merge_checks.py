@@ -25,7 +25,7 @@ def facts(**changes):
     return {
         "unread": [], "paths": ["docs/a.md"], "links": [], "changed_files": 1, "release": False, "author": mc.OWNER_ID, "head_repo": mc.REPO,
         "base": "main", "same_head": "", "labels": set(), "waiting_issues": set(), "breaking": False,
-        "word": "CLEAN", "sha": HEAD, "covers": True, "ruling": False, "changes_requested": False, **changes,
+        "word": "CLEAN", "sha": HEAD, "covers": True, "misplaced": False, "ruling": False, "changes_requested": False, **changes,
     }  # fmt: skip
 
 
@@ -46,7 +46,7 @@ class Table(unittest.TestCase):
         """Both pass only for a clean covering record without a kind, and nothing that holds."""
         count = passed = 0
         holds = [{}, {"labels": {"blocked-decision"}}, {"labels": {"needs-hugo"}}, {"author": mc.DEPENDABOT_ID}, {"author": 1}, {"author": None}, {"head_repo": "x/rocky"},
-                 {"head_repo": None}, {"release": True}, {"release": None}, {"paths": [".github/x"]}, {"paths": []}, {"paths": None}, {"links": ["a"]}, {"changed_files": 3000}, {"base": "dev"},
+                 {"head_repo": None}, {"release": True}, {"release": None}, {"paths": [".github/x"]}, {"paths": []}, {"paths": None}, {"links": ["a"]}, {"misplaced": True}, {"changed_files": 3000}, {"base": "dev"},
                  {"same_head": "x"}, {"breaking": True}, {"waiting_issues": {7}}, {"unread": ["the comments"]}, {"changes_requested": True}]  # fmt: skip
         for word, covering, ruling, hold in itertools.product(("CLEAN", "BLOCK", None), (True, False, None), (True, False), holds):
             count += 1
@@ -56,7 +56,7 @@ class Table(unittest.TestCase):
                 if "changes_requested" in hold:
                     want = ("fail", ["the maintainer requested changes"])
                 elif word == "BLOCK" and covering is True:
-                    want = ("fail", ["the newest review blocks"])
+                    want = ("fail", ["a review of this change blocks"])
                 elif word == "CLEAN" and covering is True:
                     want = ("pass", ["not decided"] if ruling else [])
                 elif hold.get("author") == mc.DEPENDABOT_ID:
@@ -84,7 +84,7 @@ class Table(unittest.TestCase):
 
 class Records(unittest.TestCase):
     def read(self, *comments):
-        r = mc.read_records([c if isinstance(c, dict) else comment(c) for c in comments], HEAD)
+        r = mc.read_records([c if isinstance(c, dict) else comment(c) for c in comments])
         return r["word"], r["sha"], r["ruling"]
 
     def test_the_strict_format(self):
@@ -124,7 +124,7 @@ class Records(unittest.TestCase):
             f"Verdict: BLOCK\nHead {HEAD}\nruling: behaviour", "Verdict: CLEAN - ruling: schema", record(ruling="schema", head=HEAD[:9]), "**Ruling:** schema",
             "the ruling: schema", "> ruling: schema",
             # Wrapped, or after `none` and another separator.
-            *(record(ruling=kind) for kind in ("none; schema", "none / security", "none and behaviour", "none + persisted", "none, \nschema", "\nbehavior", "none;\n  public-api", "**none**; **schema**")),
+            *(record(ruling=kind) for kind in ("none; schema", "none / security", "none and behaviour", "none or schema", "none plus schema", "none but schema", "none + persisted", "none & schema", "none | schema", "[security]", "(schema)", '"schema"', "\npublic api", "none, \nschema", "\nbehavior", "none;\n  public-api", "**none**; **schema**")),
             "> ruling:\n> schema",
         ):  # fmt: skip
             with self.subTest(text=text):
@@ -143,7 +143,7 @@ class Records(unittest.TestCase):
                 self.assertEqual(self.read(record(rest=f"\n\nText.\n{line}")), (None, HEAD, False))
         # Its kind still counts after a newer clean record.
         self.assertEqual(self.read(record(ruling="schema", rest="\n\nVerdict: BLOCK"), comment(record(), 2)), ("CLEAN", HEAD, True))
-        for line in ("The verdict: fine", "> Verdict: BLOCK", "  > **Verdict:** BLOCK", "> My verdict: BLOCK", "The first verdict was BLOCK.", "This is a BLOCK."):
+        for line in ("The verdict: fine", "> Verdict: BLOCK", "  > **Verdict:** BLOCK", "> My verdict: BLOCK", "No verdict-blocking issue", "the verdict: cleanup later", "The first verdict was BLOCK.", "This is a BLOCK."):
             self.assertEqual(self.read(record(rest=f"\n\n{line}")), ("CLEAN", HEAD, False), line)
 
     def test_ordinary_and_unclear_comments(self):
@@ -156,20 +156,18 @@ class Records(unittest.TestCase):
                      "ruling: schema", "Wait.\n**Ruling:** none", "- [x] ruling:", "> ruling: schema"):  # fmt: skip
             self.assertIsNone(after(text), text)
 
-    def test_an_edit_is_not_newer(self):
-        clean, block = comment(record(), 1), comment(record("BLOCK", head=OTHER), 2)
-        clean["updated_at"] = "2026-01-03T00:00:00Z"
-        for order in ((clean, block), (block, clean)):
-            self.assertEqual(self.read(*order)[:2], ("BLOCK", OTHER))
+    def test_an_edit_never_helps(self):
+        """An edited CLEAN keeps its old place. Anything else that is edited after a CLEAN becomes the newest."""
+        first = {"created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-03T00:00:00Z"}
+        for text, later, want in ((record(), record("BLOCK", head=OTHER), ("BLOCK", OTHER)), (record("BLOCK", head=OTHER, rest="\n\nStill there."), record(), ("BLOCK", OTHER)),
+                                  ("Verdict \u2014 BLOCK: a bug", record(), (None, None)), (record(), record(head=OTHER), ("CLEAN", OTHER))):  # fmt: skip
+            edited = {**comment(text), **first}
+            for order in ((edited, comment(later, 2)), (comment(later, 2), edited)):
+                self.assertEqual(self.read(*order)[:2], want, text)
 
-    def test_two_reviews_of_one_commit(self):
-        """A BLOCK for the head, or for the commit that the newest CLEAN names, counts in any order."""
-        for block, clean, want in ((HEAD, HEAD, ("BLOCK", HEAD)), (OTHER, OTHER, ("BLOCK", OTHER)), (HEAD, OTHER, ("BLOCK", HEAD)), (OTHER, HEAD, ("CLEAN", HEAD))):
-            with self.subTest(block=block, clean=clean):
-                self.assertEqual(self.read(comment(record("BLOCK", head=block)), comment(record(head=clean), 2))[:2], want)
-        both = comment(record("BLOCK", head=OTHER)), comment(record("BLOCK")), comment(record(head=OTHER), 2)
-        self.assertEqual(self.read(*both)[:2], ("BLOCK", HEAD))
-        self.assertEqual(self.read(comment(record("BLOCK")), comment("Verdict: later", 2))[0], None)
+    def test_every_blocked_commit_is_listed(self):
+        texts = record("BLOCK", head=OTHER), record("BLOCK"), record("BLOCK"), "Verdict: BLOCK", record()
+        self.assertEqual(mc.read_records(list(map(comment, texts)))["blocked"], [HEAD, OTHER])
 
     def test_two_in_the_same_second(self):
         clean, block, odd = record(), record("BLOCK"), "Verdict: later"
@@ -333,7 +331,7 @@ class Coverage(Scratch):
     def test_the_changelog(self):
         """Only added lines are free, and only while it stays a regular file."""
         reviewed = self.commit({**self.edit(20, "new"), mc.CHANGELOG: "old\nmine\n"})
-        for text, want in (("old\nmine\nmore\n", True), ("first\nold\n\nmine\n", True), ("old\nmine\n## [2.0]\n", False), ("old\nmine\n### Fixed\n", True), ("old\n", False), ("old\nMINE\n", False), ("mine\n", False), ("", False)):
+        for text, want in (("old\nmine\nmore\n", True), ("first\nold\n\nmine\n", True), ("old\nmine\n## [2.0]\n", False), ("old\nmine\n##\t[2.0]\n", False), ("old\nmine\n### Fixed\n", True), ("old\n", False), ("old\nMINE\n", False), ("mine\n", False), ("", False)):
             with self.subTest(text=text):
                 self.assertIs(self.covers(self.commit({mc.CHANGELOG: text}), reviewed), want)
                 self.sh("reset", "-q", "--hard", reviewed)
@@ -576,7 +574,7 @@ class WholeRun(Scratch):
         self.assertFalse([path for path in self.asked if "/reviews" in path])
 
     def test_a_ruling_holds(self):
-        self.comments.insert(0, comment(record("BLOCK", "schema", OTHER)))
+        self.comments.insert(0, comment(record("BLOCK", "schema", self.base)))
         self.comments[1]["created_at"] = "2026-01-02T00:00:00Z"
         self.assert_held("a review names a ruling")
         self.assertIn("Review verdict: would pass: not decided\n", self.text)
@@ -606,6 +604,43 @@ class WholeRun(Scratch):
         self.sh("mv", ".mcp.json", "plain.json")
         self.review(self.commit({}))
         self.assert_held(r"changes \.mcp\.json")
+
+    def block(self, sha, day=1):
+        return comment(record("BLOCK", head=sha), day)
+
+    def test_a_block_stands_until_a_fix(self):
+        """A newer CLEAN does not end a BLOCK on the same change. A fix does, also one in the changelog alone."""
+        blocked = self.head
+        self.move_main()
+        self.sh("merge", "-q", "--no-edit", "main")
+        updated = self.sh("rev-parse", "HEAD")
+        entry = self.commit({mc.CHANGELOG: "old\n\nentry\n"})
+        self.sh("reset", "-q", "--hard", updated)
+        fixed = self.commit(self.edit(20, "fixed"))
+        for head, clean, want in ((blocked, blocked, "would block"), (updated, updated, "would block"), (updated, blocked, "would block"), (entry, entry, "would pass"), (fixed, fixed, "would pass")):
+            with self.subTest(head=head, clean=clean):
+                self.pr["head"]["sha"] = head
+                self.comments = [self.block(blocked), comment(record(head=clean), 2)]
+                self.assertEqual(self.evaluate(), (want, "would pass"))
+        self.comments.insert(0, self.block("c" * 40))  # it cannot be fetched
+        self.assert_held("could not read the reviewed commit", self.WAITING)
+
+    def test_a_merge_that_misplaces_an_entry(self):
+        """Main is released after the branch was made, and nobody updates the branch."""
+        top, rest = "# Changelog\n\n## [Unreleased]\n\n", "- one\n- two\n- three\n"
+        self.sh("reset", "-q", "--hard", self.move_main({mc.CHANGELOG: top + rest}))
+        self.review(self.commit({mc.CHANGELOG: top + rest + "- mine\n"}))
+        self.assertEqual(self.evaluate(), self.BOTH)
+        self.move_main()
+        self.assertEqual(self.evaluate(), self.BOTH)  # main moved, no release
+        self.move_main({mc.CHANGELOG: top + "## [2.0]\n\n" + rest})
+        self.assert_held("the merge would put a changelog entry under a released version")
+        self.move_main({mc.CHANGELOG: top + "## [2.0]\n\n" + rest + "- theirs\n"})
+        self.assertEqual(self.evaluate(), self.BOTH)  # a conflict: GitHub refuses the merge
+        self.sh("reset", "-q", "--hard", "main")
+        self.review(self.commit({mc.CHANGELOG: top + "## [2.0]\n\n" + rest + "- theirs\n- a correction\n"}))
+        self.move_main()
+        self.assertEqual(self.evaluate(), self.BOTH)  # the change itself corrects a released version
 
     def test_a_link_holds(self):
         """A link can put a held folder in place, and its own path is not held."""
