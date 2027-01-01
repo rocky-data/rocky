@@ -1498,12 +1498,20 @@ effect = "allow"
             "SELECT f.value AS status FROM TABLE(FLATTEN(input => (SELECT id FROM orders))) AS f",
             "SELECT status FROM IDENTIFIER('orders')",
             "SELECT status FROM IDENTIFIER('ORDERS')",
+            "WITH x AS (TABLE orders) SELECT status FROM x",
+            "SELECT 1 AS status FROM raw.t WHERE EXISTS (TABLE orders)",
+            "SELECT status FROM my_function(TABLE(orders))",
+            "WITH RECURSIVE orders AS (SELECT status FROM orders) SELECT status FROM orders",
         ] {
             assert_eq!(check_orders_read_by("", mart), review, "{mart}");
         }
 
         let ephemeral = "[strategy]\ntype = \"ephemeral\"\n";
-        for mart in ["SELECT status FROM orders", "SELECT status FROM \"orders\""] {
+        for mart in [
+            "SELECT status FROM ORDERS",
+            "SELECT status FROM orders",
+            "SELECT status FROM \"orders\"",
+        ] {
             assert_eq!(check_orders_read_by(ephemeral, mart), review, "{mart}");
         }
 

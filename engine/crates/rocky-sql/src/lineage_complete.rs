@@ -216,7 +216,7 @@ pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<Containm
 /// review, a missing one hides a reader. So it also lists:
 ///
 /// - a table name in a string: `IDENTIFIER('t')`, `TABLE('t')`,
-///   `query_table('t')`, `FROM 't'`;
+///   `query_table('t')`, `table_changes('t', 1)`, `FROM 't'`;
 /// - `TABLE t` as a query body, and `TABLE(t)` as a function argument;
 /// - a `WITH RECURSIVE` name that its own first branch reads. DuckDB reads the
 ///   table of that name there.
@@ -249,7 +249,7 @@ struct ReadSetVisitor {
     keep_going: bool,
     /// Walking the first branch of a recursive `WITH` body a second time. The
     /// bodies nested in it are not walked twice again, so the work stays in
-    /// proportion to the nesting.
+    /// proportion to the nesting; a read of their own name counts as a table.
     in_anchor: bool,
 }
 
@@ -316,8 +316,20 @@ impl ReadSetVisitor {
         }
     }
 
-    /// Record each table that `node` names in a string. Such a name is never
-    /// a `WITH` name.
+    /// Record each table that `args` name, for a function that
+    /// [`names_a_table`]: in a string, or as `query_table(orders)`.
+    fn read_named(&mut self, args: &[FunctionArg]) {
+        for arg in args {
+            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(table))) = arg {
+                let table = table.to_string();
+                self.read_bare(&table, &table);
+            }
+            self.read_strings(arg);
+        }
+    }
+
+    /// Record each table that `node` names in a string. A `WITH` name there is
+    /// recorded too: only some warehouses look one up.
     fn read_strings<T: Visit>(&mut self, node: &T) {
         struct Strings<'a>(&'a mut Vec<String>);
         impl Visitor for Strings<'_> {
@@ -350,10 +362,10 @@ impl ReadSetVisitor {
     }
 }
 
-/// Whether a table function named `name` reads the table that its string
-/// argument names.
+/// Whether a table function named `name` reads the table that its argument
+/// names.
 fn names_a_table(name: &Ident) -> bool {
-    ["identifier", "query_table"]
+    ["identifier", "query_table", "table_changes"]
         .iter()
         .any(|function| name.value.eq_ignore_ascii_case(function))
 }
@@ -401,10 +413,13 @@ impl Visitor for ReadSetVisitor {
             for cte in &with.cte_tables {
                 let mut seen = declared.clone();
                 if with.recursive {
+                    // Inside an anchor the name is left unbound instead: its
+                    // own anchor may read the table, and a second walk at
+                    // each level would multiply.
                     if !self.in_anchor {
                         self.read_anchor(cte, &seen);
+                        seen.insert(&cte.alias.name, ());
                     }
-                    seen.insert(&cte.alias.name, ());
                 }
                 cte_scopes.push((std::ptr::from_ref(cte.query.as_ref()), seen));
                 declared.insert(&cte.alias.name, ());
@@ -449,7 +464,7 @@ impl Visitor for ReadSetVisitor {
                         ObjectNamePart::Identifier(ident) => ident.quote_style != Some('\''),
                         ObjectNamePart::Function(function) => {
                             if name.0.len() == 1 && names_a_table(&function.name) {
-                                self.read_strings(&function.args);
+                                self.read_named(&function.args);
                             }
                             return self.refuse();
                         }
@@ -479,7 +494,7 @@ impl Visitor for ReadSetVisitor {
                 if let [ObjectNamePart::Identifier(function)] = name.0.as_slice()
                     && names_a_table(function)
                 {
-                    self.read_strings(&args.args);
+                    self.read_named(&args.args);
                 }
                 self.refuse()
             }
@@ -489,8 +504,9 @@ impl Visitor for ReadSetVisitor {
                     Expr::Function(function) => {
                         if let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice()
                             && names_a_table(name)
+                            && let FunctionArguments::List(list) = &function.args
                         {
-                            self.read_strings(&function.args);
+                            self.read_named(&list.args);
                         }
                     }
                     _ => {}
@@ -942,12 +958,17 @@ mod tests {
             "SELECT * FROM TABLE('orders')",
             "SELECT * FROM IDENTIFIER('orders')",
             "SELECT * FROM query_table('orders')",
+            "SELECT * FROM query_table(orders)",
+            "SELECT * FROM table_changes('orders', 1)",
             "SELECT * FROM 'orders'",
             // DuckDB reads the table in the first branch, or in a body that
             // does not repeat itself.
             "WITH RECURSIVE orders AS (SELECT a FROM orders UNION ALL \
              SELECT a + 1 FROM orders WHERE a < 3) SELECT * FROM orders",
             "WITH RECURSIVE orders AS (SELECT a FROM orders) SELECT * FROM orders",
+            "WITH RECURSIVE orders AS (WITH RECURSIVE orders AS (SELECT a FROM orders \
+             UNION ALL SELECT a + 1 FROM orders WHERE a < 3) SELECT a FROM orders \
+             UNION ALL SELECT a FROM orders WHERE false) SELECT * FROM orders",
         ] {
             assert!(
                 reads(sql).contains(&"orders".to_string()),
