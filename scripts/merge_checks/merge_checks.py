@@ -59,8 +59,17 @@ RECORD = re.compile(rf"Verdict: (CLEAN|BLOCK|CLEAN with nits) \u00b7 ruling: (no
 MARKUP = re.compile(r"\[x\]|</?\w[^<>]*>", re.I)  # a ticked task and an HTML tag: markup that holds letters
 VERDICT_LINE = re.compile(r"[\W\d_]*verdict", re.I)
 RULING_LINE = re.compile(r"[\W\d_]*ruling[*_`]*:", re.I)
-# A kind on the same line as `ruling:`, in any form. Reading one too many only holds the pull request.
-NAMED_KIND = re.compile(r"\bruling[*_`]*:[ \t*_`]*(?:none[ \t*_`]*,[ \t*_`]*)?(?!none\b)\w", re.I)
+# A kind after `ruling:`, in any form. Reading one too many only holds the pull request. On the same line any word is
+# one, also after `none,`. After a line break, or after `none` and another separator, only a known kind is.
+GAP, WRAP = r"[ \t*_`\"'(\[]*", r"[ \t*_`>-]*(?:\n[ \t*_`>-]*)?"
+NAMED_KIND = re.compile(
+    rf"\bruling[*_`]*:(?:{GAP}(?:none{GAP},{GAP})?(?!none\b)\w"
+    rf"|{WRAP}(?:none{WRAP}(?:[,;/+&|]|\b(?:and|or|plus|but)\b){WRAP})?(?:behaviou?r|schema|persisted|security|public[- ]api)\b)",
+    re.I,
+)
+SECOND_VERDICT = re.compile(r"\bverdict[\W_]{1,10}(?:clean|block)\b", re.I)  # anywhere in a line
+LOOSE_BLOCK = re.compile(r"[\W\d_]*verdict[\W_]*block", re.I)  # the start of a line
+ANY_SHA = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", re.I)
 VERDICT_LIKE = re.compile(r"verdict.{0,40}?[:\u2013\u2014-]", re.I | re.S)
 SAFE_PATH = re.compile(r"[\w./+-]{1,200}", re.A)
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -78,31 +87,42 @@ class Missing(Unread):
 
 
 def parse_record(body):
-    """One comment as {word, sha, ruling}, or None for an ordinary comment.
+    """One comment as {word, sha, ruling, blocks, blocked}, or None for an ordinary comment.
 
     `word` is CLEAN, BLOCK or None. None is an unclear record: a verdict in another form, or a second verdict beside
-    a proper one. It counts as the newest record, so the check waits. `ruling` is True when the comment names a kind,
-    in any form: a record in an older form still holds the pull request.
+    a proper one. It counts as the newest record, so the check waits. `blocks` is True when the first verdict line says
+    BLOCK, in any form: a slip in the form, or a second verdict later, never ends a BLOCK. `blocked` holds the commit
+    that a proper BLOCK names, and every full SHA of another one: a base can stand before the head there, and a commit
+    of main never matches. `ruling` is True when the comment names a kind, in any form: a record in an older form still
+    holds the pull request.
     """
     body = (body or "").replace("\r\n", "\n")
     match = RECORD.match(body)
     ruling = bool(NAMED_KIND.search(body))
     lines = [MARKUP.sub("", line) for line in body.split("\n")]
+    first = next((line for line in lines if VERDICT_LINE.match(line) and not line.lstrip().startswith(">")), "")
+    blocks = bool(LOOSE_BLOCK.match(first))
+    block = {"blocks": blocks, "blocked": ({match[3]} if match else {sha.lower() for sha in ANY_SHA.findall(body)}) if blocks else set()}
     if match:
         # Quoted lines are the words of another text. A line in a code block or an HTML comment counts.
-        second = any(VERDICT_LINE.match(line) for line in lines[1:] if not line.lstrip().startswith(">"))
-        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling}
-    if ruling or VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
-        return {"word": None, "sha": None, "ruling": ruling}
+        second = any(VERDICT_LINE.match(line) or SECOND_VERDICT.search(line) for line in lines[1:] if not line.lstrip().startswith(">"))
+        return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling, **block}
+    if ruling or blocks or VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
+        return {"word": None, "sha": None, "ruling": ruling, **block}
     return None
 
 
 def read_records(comments):
-    """The newest review record, and whether any record names a ruling kind. Only the maintainer's comments count."""
-    records = [(c["updated_at"], record) for c in comments if account(c) == OWNER_ID and (record := parse_record(c["body"]))]
+    """The newest review record, the commits that any record blocks (None for a BLOCK without a readable commit), and
+    whether any record names a ruling kind. Only the
+    maintainer's comments count. An edit makes a record newer only when it does not say CLEAN: an edit must never let an
+    old CLEAN win over a later BLOCK."""
+    records = [(c["created_at" if record["word"] == "CLEAN" else "updated_at"], record)
+               for c in comments if account(c) == OWNER_ID and (record := parse_record(c["body"]))]  # fmt: skip
     # Two in the same second: the stricter one counts.
     _, last = max(records, key=lambda r: (r[0], ["CLEAN", None, "BLOCK"].index(r[1]["word"])), default=(None, {"word": None, "sha": None}))
-    return {"word": last["word"], "sha": last["sha"], "ruling": any(record["ruling"] for _, record in records)}
+    return {"word": last["word"], "sha": last["sha"], "ruling": any(record["ruling"] for _, record in records),
+            "blocked": sorted({sha for _, record in records if record["blocks"] for sha in record["blocked"] or {None}}, key=str)}  # fmt: skip
 
 
 def keeps_lines(before, after):
@@ -152,6 +172,8 @@ def decide(facts):
     holds += [f"changes {show(p)}" for p in held[:5]]
     if len(held) > 5:
         holds.append(f"changes {len(held) - 5} more held paths")
+    if facts["links"]:  # it can put a held folder or file in place under a path that is not held
+        holds.append(f"{show(facts['links'][0])} is a symbolic link or a submodule")
     if facts["release"] is not False:
         holds.append("a release" if facts["release"] else "cannot tell if it is a release")
     if facts["author"] != OWNER_ID:
@@ -166,6 +188,10 @@ def decide(facts):
         holds.append(facts["same_head"])
     holds += [f"has the label {name}" for name in sorted(HOLD_LABELS & facts["labels"])]
     holds += [f"closes #{n}, which has a label that holds" for n in sorted(facts["waiting_issues"])]
+    if None in facts["blocked"]:
+        holds.append("a review that blocks names no commit with its full SHA: correct that comment")
+    if facts["misplaced"]:
+        holds.append("the merge would put a changelog entry under a released version: update the branch and move the entry")
     if facts["ruling"]:
         holds.append("a review names a ruling that the maintainer decides")
 
@@ -173,7 +199,7 @@ def decide(facts):
     if facts["changes_requested"]:
         review = ("fail", ["the maintainer requested changes"])
     elif word == "BLOCK":
-        review = ("fail", ["the newest review blocks"])
+        review = ("fail", ["a review of this change blocks"])
     elif word == "CLEAN":
         review = ("pass", ["not decided"] if facts["ruling"] else [])
     elif facts["author"] == DEPENDABOT_ID:
@@ -256,38 +282,82 @@ def merge_base(main, sha, what):
     return git("merge-base", main, sha, what=what).decode().strip()
 
 
+def heading(line):
+    return re.match(rb"##[ \t]", line) is not None
+
+
+def changelog_change(start, end, what):
+    """What `end` changes in engine/CHANGELOG.md against `start`: (any change, added lines, removed lines, the added
+    lines that are in the section of a released version). Blank lines do not count."""
+    diff = git(*DIFF, "--no-renames", "--text", start, end, "--", f":(top,literal){CHANGELOG}", what=what)
+    hunks = diff.partition(b"\n@@ ")[2]
+    added, removed, number = {}, [], 0  # `added`: line number in the new file -> text
+    for line in (b"@@ " + hunks).split(b"\n") if hunks else []:
+        if line.startswith(b"@@ "):
+            number = int(re.match(rb"@@ -\S+ \+(\d+)", line)[1])
+        elif line.startswith(b"+"):
+            added[number] = line[1:]
+            number += 1
+        elif line.startswith(b"-") and line[1:].strip():
+            removed.append(line[1:])
+    added = {n: line for n, line in added.items() if line.strip()}
+    text = git("cat-file", "blob", f"{end}:{CHANGELOG}", what=what) if added else b""
+    section, released = b"", []
+    for n, line in enumerate(text.split(b"\n"), 1):
+        section = line.lower() if heading(line) else section
+        if n in added and section and not re.match(rb"##[ \t]+\[unreleased\]", section):
+            released.append(line)
+    return bool(diff), list(added.values()), removed, released
+
+
 def changelog_grew(main, head, reviewed, what):
     """True when engine/CHANGELOG.md is a regular file that keeps every line the reviewed change added to it, the head
-    removes no more lines of main than the reviewed change did, and no release heading came after the review. Blank
-    lines do not count."""
-    def change(sha):
-        diff = git(*DIFF, "--no-renames", "--text", merge_base(main, sha, what), sha, "--", f":(top,literal){CHANGELOG}", what=what)
-        lines = diff.partition(b"\n@@ ")[2].split(b"\n")[1:]
-        return bool(diff), *([x[1:] for x in lines if x.startswith(sign) and x[1:].strip()] for sign in (b"+", b"-"))
-    (before, added, removed), (after, added_now, removed_now) = change(reviewed), change(head)
+    removes no more lines of main than the reviewed change did, and no release heading came after the review. An entry
+    that was under `## [Unreleased]` must still be there: a merge of main after a release can leave it under the
+    released version."""
+    (before, added, removed, released), (after, added_now, removed_now, released_now) = (
+        changelog_change(merge_base(main, sha, what), sha, what) for sha in (reviewed, head))  # fmt: skip
     if not before and not after:
         return True
     if not git("ls-tree", head, "--", CHANGELOG, what=what).startswith(b"100644 blob "):
         return False
     text = git("cat-file", "blob", f"{head}:{CHANGELOG}", what=what)
-    headings, headings_now = ([line for line in lines if line.startswith(b"## ")] for lines in (added, added_now))
-    return removed == removed_now and headings == headings_now and keeps_lines(added, text.split(b"\n"))
+    return (removed == removed_now and released == released_now and keeps_lines(added, text.split(b"\n"))
+            and list(filter(heading, added)) == list(filter(heading, added_now)))  # fmt: skip
 
 
-def same_place(start, head, reviewed, what):
-    """True when a clean merge of `start`, the point of main that the head has, into the reviewed commit gives the files
-    of the head, changelog aside."""
-    # Exit 1 is a conflict. One in the changelog is judged by changelog_grew().
-    out = git("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", reviewed, start, what=what, accept=(0, 1))
+def merge_misplaces_an_entry(main, head, what):
+    """True when the merge into main would put a changelog entry under a released version, and the change itself does
+    not. That happens when main was released after the branch last took main in."""
+    start = merge_base(main, head, what)
+    if start == main:
+        return False
+    tree, conflicts = merged(head, main, what)
+    # GitHub refuses a merge with a conflict.
+    return not conflicts and changelog_change(main, tree, what)[3] != changelog_change(start, head, what)[3]
+
+
+def merged(one, other, what):
+    """(the tree of a merge of two commits, the set of files with a conflict)"""
+    # Exit 1 is a conflict.
+    out = git("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", one, other, what=what, accept=(0, 1))
     tree, *conflicts = [part.decode("utf-8", "replace") for part in out.split(b"\0") if part]
     if not SHA.fullmatch(tree):
         raise Unread(what)
+    return tree, set(conflicts)
+
+
+def same_place(start, head, reviewed, what, exact=False):
+    """True when a clean merge of `start`, the point of main that the head has, into the reviewed commit gives the files
+    of the head, changelog aside. `exact`: the changelog counts too, unless the merge has a conflict in it."""
+    tree, conflicts = merged(reviewed, start, what)
     differ = git("diff", "--name-only", "-z", "--no-renames", tree, head, what=what).decode("utf-8", "replace").split("\0")
-    return set(conflicts) | set(differ) - {""} <= {CHANGELOG}
+    return conflicts | set(differ) - {""} <= (conflicts & {CHANGELOG} if exact else {CHANGELOG})
 
 
-def covers(main, head, reviewed):
-    """True when a record for `reviewed` speaks for `head`: the same commit, or the same change in the same place."""
+def covers(main, head, reviewed, exact=False):
+    """True when a record for `reviewed` speaks for `head`: the same commit, or the same change in the same place.
+    `exact`: new changelog lines end it too. A BLOCK ends with any fix, a CLEAN does not end with an entry."""
     if reviewed in (None, head):
         return reviewed == head
     what = "the reviewed commit"
@@ -296,7 +366,14 @@ def covers(main, head, reviewed):
     # A commit of main is no change. A review on a newer main than the head has did not see the head's own difference.
     if base == reviewed or merge_base(start, reviewed, what) != base:
         return False
+    if exact:
+        return same_place(start, head, reviewed, what, exact=True)
     return same_place(start, head, reviewed, what) and changelog_grew(main, head, reviewed, what)
+
+
+def same_change(main, one, other):
+    """True when two commits hold the same change, each on its own point of main. Every file counts, the changelog too."""
+    return covers(main, one, other, exact=True) or covers(main, other, one, exact=True)
 
 
 # ---- facts from GitHub ----
@@ -349,10 +426,10 @@ def gather(pr, rows):
     `rows`: the open pull requests."""
     head, number, author, others = pr["head"]["sha"], pr["number"], account(pr), twins(pr, rows)
     facts = {
-        "unread": [], "paths": None, "changed_files": 0, "release": None, "breaking": "!:" in (pr["title"] or ""), "author": author,
+        "unread": [], "paths": None, "links": [], "changed_files": 0, "release": None, "breaking": "!:" in (pr["title"] or ""), "author": author,
         "head_repo": (pr["head"]["repo"] or {}).get("full_name"), "base": pr["base"]["ref"], "labels": label_names(pr), "waiting_issues": set(),
         "same_head": "" if not others else "another open pull request has the same head" if all(map(from_here, others)) else "an open pull request from a fork has the same head",
-        "word": None, "sha": None, "covers": None, "ruling": False, "changes_requested": False,
+        "word": None, "sha": None, "covers": None, "blocked": [], "misplaced": False, "ruling": False, "changes_requested": False,
     }  # fmt: skip
     messages, main, links = "", None, None
 
@@ -381,8 +458,10 @@ def gather(pr, rows):
         fetch(head, what)
         start = merge_base(tip, head, what)
         # Without rename detection, a renamed file shows its old and its new path.
-        names = git("diff", "--name-only", "-z", "--no-renames", start, head, what=what)
-        paths = [p.decode("utf-8", "replace") for p in names.split(b"\0") if p]
+        # Each file gives two parts: `:<old mode> <new mode> <old blob> <new blob> <status>` and its path.
+        parts = git("diff", "--raw", "-z", "--no-renames", start, head, what=what).decode("utf-8", "replace").split("\0")[:-1]
+        paths = parts[1::2]
+        facts["links"] = [path for entry, path in zip(parts[::2], paths) if entry.split()[1] in ("120000", "160000")]
         patches = {p: git(*DIFF, "--no-renames", "--text", start, head, "--", f":(top,literal){p}", what="a release manifest").decode("utf-8", "replace")
                    for p in paths if MANIFEST.match(p)}  # fmt: skip
         messages = git("log", "--format=%B", f"{start}..{head}", what="the commit messages").decode("utf-8", "replace")
@@ -393,6 +472,16 @@ def gather(pr, rows):
         if main is None:
             raise Unread("the commits to compare")
         facts["covers"] = covers(main, head, facts["sha"])
+        # Two reviewers can disagree: a BLOCK stands until the change is fixed, also when a CLEAN is newer. It is compared
+        # with the commit that the CLEAN names too: a changelog line after both is no fix.
+        if facts["word"] == "CLEAN" and facts["covers"]:
+            facts["covers"] = None  # until each BLOCK is compared
+            facts["word"] = "BLOCK" if any([same_change(main, commit, sha) for sha in facts["blocked"] if sha for commit in {head, facts["sha"]}]) else "CLEAN"
+            facts["covers"] = True
+
+    def changelog():
+        if main is not None:
+            facts["misplaced"] = merge_misplaces_an_entry(main, head, "the changelog after a merge")
 
     def issues():
         # A squash merge puts the title and the commit messages on main, so they close issues too.
@@ -410,6 +499,7 @@ def gather(pr, rows):
     step(records)
     step(files)
     step(coverage)
+    step(changelog)
     if author == OWNER_ID:  # any other pull request is held already
         step(issues)
     return facts

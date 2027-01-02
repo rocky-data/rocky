@@ -23,9 +23,9 @@ WORKFLOW = (mc.ROOT / ".github/workflows/merge-checks.yml").read_text()
 
 def facts(**changes):
     return {
-        "unread": [], "paths": ["docs/a.md"], "changed_files": 1, "release": False, "author": mc.OWNER_ID, "head_repo": mc.REPO,
+        "unread": [], "paths": ["docs/a.md"], "links": [], "changed_files": 1, "release": False, "author": mc.OWNER_ID, "head_repo": mc.REPO,
         "base": "main", "same_head": "", "labels": set(), "waiting_issues": set(), "breaking": False,
-        "word": "CLEAN", "sha": HEAD, "covers": True, "ruling": False, "changes_requested": False, **changes,
+        "word": "CLEAN", "sha": HEAD, "covers": True, "blocked": [], "misplaced": False, "ruling": False, "changes_requested": False, **changes,
     }  # fmt: skip
 
 
@@ -34,7 +34,7 @@ def record(word="CLEAN", ruling="none", head=HEAD, rest=""):
 
 
 def comment(body, day=1, author=mc.OWNER_ID):
-    return {"user": {"id": author}, "created_at": "2025-01-01T00:00:00Z", "updated_at": f"2026-01-{day:02}T00:00:00Z", "body": body}
+    return {"user": {"id": author}, "created_at": f"2026-01-{day:02}T00:00:00Z", "updated_at": f"2026-01-{day:02}T00:00:00Z", "body": body}
 
 
 def states(f):
@@ -46,7 +46,7 @@ class Table(unittest.TestCase):
         """Both pass only for a clean covering record without a kind, and nothing that holds."""
         count = passed = 0
         holds = [{}, {"labels": {"blocked-decision"}}, {"labels": {"needs-hugo"}}, {"author": mc.DEPENDABOT_ID}, {"author": 1}, {"author": None}, {"head_repo": "x/rocky"},
-                 {"head_repo": None}, {"release": True}, {"release": None}, {"paths": [".github/x"]}, {"paths": []}, {"paths": None}, {"changed_files": 3000}, {"base": "dev"},
+                 {"head_repo": None}, {"release": True}, {"release": None}, {"paths": [".github/x"]}, {"paths": []}, {"paths": None}, {"links": ["a"]}, {"misplaced": True}, {"blocked": [None]}, {"changed_files": 3000}, {"base": "dev"},
                  {"same_head": "x"}, {"breaking": True}, {"waiting_issues": {7}}, {"unread": ["the comments"]}, {"changes_requested": True}]  # fmt: skip
         for word, covering, ruling, hold in itertools.product(("CLEAN", "BLOCK", None), (True, False, None), (True, False), holds):
             count += 1
@@ -56,7 +56,7 @@ class Table(unittest.TestCase):
                 if "changes_requested" in hold:
                     want = ("fail", ["the maintainer requested changes"])
                 elif word == "BLOCK" and covering is True:
-                    want = ("fail", ["the newest review blocks"])
+                    want = ("fail", ["a review of this change blocks"])
                 elif word == "CLEAN" and covering is True:
                     want = ("pass", ["not decided"] if ruling else [])
                 elif hold.get("author") == mc.DEPENDABOT_ID:
@@ -123,19 +123,27 @@ class Records(unittest.TestCase):
             *(record(ruling=kind) for kind in ("none, schema", "schema, none", "schema,behaviour", "schema or default", "schema, ", "Schema", "`schema`")),
             f"Verdict: BLOCK\nHead {HEAD}\nruling: behaviour", "Verdict: CLEAN - ruling: schema", record(ruling="schema", head=HEAD[:9]), "**Ruling:** schema",
             "the ruling: schema", "> ruling: schema",
+            # Wrapped, or after `none` and another separator.
+            *(record(ruling=kind) for kind in ("none; schema", "none / security", "none and behaviour", "none or schema", "none plus schema", "none but schema", "none + persisted", "none & schema", "none | schema", "[security]", "(schema)", '"schema"', "\npublic api", "none, \nschema", "\nbehavior", "none;\n  public-api", "**none**; **schema**")),
+            "> ruling:\n> schema",
         ):  # fmt: skip
             with self.subTest(text=text):
                 self.assertEqual(self.read(comment(good), comment(text, 2)), (None, None, True))
                 self.assertEqual(self.read(comment(text), comment(good, 2)), ("CLEAN", HEAD, True))
 
+    def test_no_kind_after_none(self):
+        for rest in ("none. Schema is as before", "none (schema as before)", "none\n\nSchema: as before", "none; all tests pass", "\n\nschema"):
+            with self.subTest(rest=rest):
+                self.assertEqual(self.read(f"Text. The ruling: {rest}")[2], False)
+
     def test_a_second_verdict_line_is_unclear(self):
         for line in ("Verdict: BLOCK", "verdicts differ", "**Verdict** later", "- [x] Verdict: BLOCK", "- [ ] verdict", "1. Verdict", "## _Verdict_", "<b>Verdict</b>", "<!-- Verdict: BLOCK -->",
-                     "```\nVerdict: BLOCK\n```", "    Verdict: BLOCK"):  # fmt: skip
+                     "```\nVerdict: BLOCK\n```", "    Verdict: BLOCK", "- After the fix, **verdict:** BLOCK", "The new verdict is below. Verdict - clean"):  # fmt: skip
             with self.subTest(line=line):
                 self.assertEqual(self.read(record(rest=f"\n\nText.\n{line}")), (None, HEAD, False))
         # Its kind still counts after a newer clean record.
         self.assertEqual(self.read(record(ruling="schema", rest="\n\nVerdict: BLOCK"), comment(record(), 2)), ("CLEAN", HEAD, True))
-        for line in ("The verdict: fine", "> Verdict: BLOCK", "  > **Verdict:** BLOCK", "This is a BLOCK."):
+        for line in ("The verdict: fine", "> Verdict: BLOCK", "  > **Verdict:** BLOCK", "> My verdict: BLOCK", "No verdict-blocking issue", "the verdict: cleanup later", "The first verdict was BLOCK.", "This is a BLOCK."):
             self.assertEqual(self.read(record(rest=f"\n\n{line}")), ("CLEAN", HEAD, False), line)
 
     def test_ordinary_and_unclear_comments(self):
@@ -148,12 +156,34 @@ class Records(unittest.TestCase):
                      "ruling: schema", "Wait.\n**Ruling:** none", "- [x] ruling:", "> ruling: schema"):  # fmt: skip
             self.assertIsNone(after(text), text)
 
-    def test_the_newest_by_update(self):
-        clean, block = comment(record(), 2), comment(record("BLOCK"), 1)
-        self.assertEqual(self.read(clean, block)[0], "CLEAN")
-        block["updated_at"] = "2026-01-03T00:00:00Z"  # edited
-        self.assertEqual(self.read(clean, block)[0], "BLOCK")
-        self.assertEqual(self.read(block, clean)[0], "BLOCK")
+    def test_an_edit_never_helps(self):
+        """An edited CLEAN keeps its old place. Anything else that is edited after a CLEAN becomes the newest."""
+        first = {"created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-03T00:00:00Z"}
+        for text, later, want in ((record(), record("BLOCK", head=OTHER), ("BLOCK", OTHER)), (record("BLOCK", head=OTHER, rest="\n\nStill there."), record(), ("BLOCK", OTHER)),
+                                  ("Verdict \u2014 BLOCK: a bug", record(), (None, None)), (record(), record(head=OTHER), ("CLEAN", OTHER))):  # fmt: skip
+            edited = {**comment(text), **first}
+            for order in ((edited, comment(later, 2)), (comment(later, 2), edited)):
+                self.assertEqual(self.read(*order)[:2], want, text)
+
+    def test_every_blocked_commit_is_listed(self):
+        texts = record("BLOCK", head=OTHER), record("BLOCK"), record("BLOCK"), "Verdict: BLOCK", record()
+        self.assertEqual(mc.read_records(list(map(comment, texts)))["blocked"], [None, HEAD, OTHER])
+        for later in ("The earlier verdict: CLEAN missed this.", "Verdict stands until the crash is fixed."):  # an unclear text never ends a BLOCK
+            self.assertEqual(mc.read_records([comment(record("BLOCK", rest=f"\n\n{later}")), comment(record(), 2)])["blocked"], [HEAD])
+        for text in (record(rest="\n\nThe earlier verdict: BLOCK is fixed."), record(rest="\n\nVerdict: BLOCK"), "> " + record("BLOCK"), "The verdict: BLOCK of " + HEAD + " is fixed.", "This is a BLOCK."):
+            self.assertEqual(mc.read_records([comment(text)])["blocked"], [], text)
+
+    def test_a_slip_in_the_form_never_ends_a_block(self):
+        good = record("BLOCK")
+        for text in (good + " ", good + "\nIt crashes.", "**Verdict: BLOCK**\nHead `" + HEAD + "`", "## " + good, "Note.\n\n" + good, "  " + good, good.replace("\u00b7", "-"), good.replace(" \u00b7 ruling: none", ""),
+                     good.replace("Verdict: BLOCK", "verdict: blocked"), record("BLOCK with nits"), record("BLOCK", head=HEAD.upper()), good.replace("Head ", "Head: "), "```\n" + good + "\n```", "- " + good,
+                     "Verdict BLOCK\nHead " + HEAD, "**Verdict** BLOCK\n\nHead `" + HEAD + "`", good + f"\n\nFixed in {OTHER}."):  # fmt: skip
+            with self.subTest(text=text):
+                self.assertEqual(mc.read_records([comment(text), comment(record(), 2)])["blocked"], [HEAD])
+        # Another form can name a base first, so each commit counts.
+        self.assertEqual(mc.read_records([comment(f"Verdict: BLOCK\nBase {OTHER}\nHead {HEAD}")])["blocked"], [HEAD, OTHER])
+        for text in (record("BLOCK", head=HEAD[:12]), "Verdict: BLOCK", record("BLOCK", head=HEAD + "a")):
+            self.assertEqual(mc.read_records([comment(text), comment(record(), 2)])["blocked"], [None], text)
 
     def test_two_in_the_same_second(self):
         clean, block, odd = record(), record("BLOCK"), "Verdict: later"
@@ -317,7 +347,7 @@ class Coverage(Scratch):
     def test_the_changelog(self):
         """Only added lines are free, and only while it stays a regular file."""
         reviewed = self.commit({**self.edit(20, "new"), mc.CHANGELOG: "old\nmine\n"})
-        for text, want in (("old\nmine\nmore\n", True), ("first\nold\n\nmine\n", True), ("old\nmine\n## [2.0]\n", False), ("old\nmine\n### Fixed\n", True), ("old\n", False), ("old\nMINE\n", False), ("mine\n", False), ("", False)):
+        for text, want in (("old\nmine\nmore\n", True), ("first\nold\n\nmine\n", True), ("old\nmine\n## [2.0]\n", False), ("old\nmine\n##\t[2.0]\n", False), ("old\nmine\n### Fixed\n", True), ("old\n", False), ("old\nMINE\n", False), ("mine\n", False), ("", False)):
             with self.subTest(text=text):
                 self.assertIs(self.covers(self.commit({mc.CHANGELOG: text}), reviewed), want)
                 self.sh("reset", "-q", "--hard", reviewed)
@@ -357,13 +387,31 @@ class Coverage(Scratch):
     def test_release_headings(self):
         """One that was there at the review, or that came from main, is free. A second equal one is not."""
         reviewed = self.commit({**self.edit(20, "new"), mc.CHANGELOG: "old\n\n## [2.0]\n"})
-        self.assertTrue(self.covers(self.commit({mc.CHANGELOG: "old\n\n## [2.0]\nmore\n"}), reviewed))
+        self.assertTrue(self.covers(self.commit({mc.CHANGELOG: "more\nold\n\n## [2.0]\n"}), reviewed))
         self.assertFalse(self.covers(self.commit({mc.CHANGELOG: "old\n\n## [2.0]\nmore\n## [2.0]\n"}), reviewed))
         self.sh("reset", "-q", "--hard", self.base)
         reviewed = self.commit(self.edit(20, "new"))
         self.move_main({mc.CHANGELOG: "## [2.0]\nold\n\n"})
         self.sh("merge", "-q", "--no-edit", "main")
         self.assertTrue(self.covers(self.sh("rev-parse", "HEAD"), reviewed))
+
+    def test_an_entry_that_ends_under_a_released_version(self):
+        """Main is released after the review. A clean merge then leaves the entry under the released version."""
+        top, rest = "# Changelog\n\n## [Unreleased]\n\n", "### Fixed\n\n- one\n- two\n- three\n"
+        self.sh("reset", "-q", "--hard", self.move_main({mc.CHANGELOG: top + rest}))
+        reviewed = self.commit({**self.edit(20, "new"), mc.CHANGELOG: top + rest + "- mine\n"})
+        released = top + "## [2.0]\n\n" + rest
+        self.move_main({mc.CHANGELOG: released})
+        self.sh("merge", "-q", "--no-edit", "main")
+        self.assertEqual((self.origin / mc.CHANGELOG).read_text(), released + "- mine\n")  # git put it there
+        self.assertFalse(self.covers(self.sh("rev-parse", "HEAD"), reviewed))
+        self.assertTrue(self.covers(self.commit({mc.CHANGELOG: released.replace("## [2.0]", "### Fixed\n\n- mine\n\n## [2.0]")}), reviewed))
+        # A correction of a released version that the review saw keeps its verdict.
+        reviewed = self.commit({mc.CHANGELOG: released + "- late\n"})
+        self.move_main()
+        self.sh("merge", "-q", "--no-edit", "main")
+        self.assertTrue(self.covers(self.sh("rev-parse", "HEAD"), reviewed))
+        self.assertFalse(self.covers(self.commit({mc.CHANGELOG: released + "- late\n- more\n"}), reviewed))
 
     def test_a_new_commit_with_the_same_files(self):
         reviewed = self.commit({**self.edit(20, "new"), "logo.png": b"\0one"}, "first message")
@@ -542,8 +590,8 @@ class WholeRun(Scratch):
         self.assertFalse([path for path in self.asked if "/reviews" in path])
 
     def test_a_ruling_holds(self):
-        self.comments.insert(0, comment(record("BLOCK", "schema", OTHER)))
-        self.comments[1]["updated_at"] = "2026-01-02T00:00:00Z"
+        self.comments.insert(0, comment(record("BLOCK", "schema", self.base)))
+        self.comments[1]["created_at"] = "2026-01-02T00:00:00Z"
         self.assert_held("a review names a ruling")
         self.assertIn("Review verdict: would pass: not decided\n", self.text)
         self.comments.pop()
@@ -572,6 +620,94 @@ class WholeRun(Scratch):
         self.sh("mv", ".mcp.json", "plain.json")
         self.review(self.commit({}))
         self.assert_held(r"changes \.mcp\.json")
+
+    def block(self, sha, day=1):
+        return comment(record("BLOCK", head=sha), day)
+
+    def test_a_block_stands_until_a_fix(self):
+        """A newer CLEAN does not end a BLOCK on the same change. A fix does, also one in the changelog alone."""
+        blocked = self.head
+        self.move_main()
+        self.sh("merge", "-q", "--no-edit", "main")
+        updated = self.sh("rev-parse", "HEAD")
+        entry = self.commit({mc.CHANGELOG: "old\n\nentry\n"})
+        self.sh("reset", "-q", "--hard", updated)
+        fixed = self.commit(self.edit(20, "fixed"))
+        self.sh("reset", "-q", "--hard", blocked)
+        line = self.commit({mc.CHANGELOG: "old\n\nentry\n"})
+        more = self.commit({mc.CHANGELOG: "old\n\nentry\nmore\n"})
+        for head, clean, want in ((line, blocked, "would block"), (more, line, "would pass"), (blocked, blocked, "would block"), (updated, updated, "would block"), (updated, blocked, "would block"), (entry, entry, "would pass"), (fixed, fixed, "would pass")):
+            with self.subTest(head=head, clean=clean):
+                self.pr["head"]["sha"] = head
+                self.comments = [self.block(blocked), comment(record(head=clean), 2)]
+                self.assertEqual(self.evaluate(), (want, "would pass"))
+        # A BLOCK for the head, about its new changelog line, and a late CLEAN for the commit before it.
+        self.pr["head"]["sha"] = line
+        self.comments = [self.block(line), comment(record(head=blocked), 2)]
+        self.assertEqual(self.evaluate(), ("would block", "would pass"))
+        # A slip in the form of the BLOCK. Without a readable commit it holds until the comment is corrected.
+        self.comments[0] = comment(f"**Verdict: BLOCK**\nHead {line}\nIt crashes.")
+        self.assertEqual(self.evaluate(), ("would block", "would pass"))
+        self.comments[0] = comment(f"Verdict: BLOCK\nHead {line[:9]}")
+        self.assert_held("a review that blocks names no commit")
+        # The same change on an older main is no fix.
+        self.pr["head"]["sha"] = blocked
+        self.comments = [self.block(updated), comment(record(head=blocked), 2)]
+        self.assertEqual(self.evaluate(), ("would block", "would pass"))
+        self.comments.insert(0, self.block("c" * 40))  # it cannot be fetched
+        self.assert_held("could not read the reviewed commit", self.WAITING)
+
+    def test_a_conflict_in_the_changelog_ends_no_block(self):
+        """Two pull requests add an entry at the same place, and the update keeps both. The code is as it was."""
+        blocked = self.commit({mc.CHANGELOG: "old\nmine\n"})
+        self.move_main({mc.CHANGELOG: "old\ntheirs\n"})
+        for files, want in (({}, "would block"), (self.edit(20, "fixed"), "would pass")):
+            self.sh("reset", "-q", "--hard", blocked)
+            self.sh("merge", "-q", "main", check=False)
+            self.review(self.commit({mc.CHANGELOG: "old\ntheirs\nmine\n", **files}))
+            self.comments = [self.block(blocked), comment(record(head=self.pr["head"]["sha"]), 2)]
+            self.assertEqual(self.evaluate(), (want, "would pass"))
+
+    def test_a_merge_that_misplaces_an_entry(self):
+        """Main is released after the branch was made, and nobody updates the branch."""
+        top, rest = "# Changelog\n\n## [Unreleased]\n\n", "- one\n- two\n- three\n"
+        self.sh("reset", "-q", "--hard", self.move_main({mc.CHANGELOG: top + rest}))
+        self.review(self.commit({mc.CHANGELOG: top + rest + "- mine\n"}))
+        self.assertEqual(self.evaluate(), self.BOTH)
+        self.move_main()
+        self.assertEqual(self.evaluate(), self.BOTH)  # main moved, no release
+        self.move_main({mc.CHANGELOG: top + "## [2.0]\n\n" + rest})
+        self.assert_held("the merge would put a changelog entry under a released version")
+        self.move_main({mc.CHANGELOG: top + "## [2.0]\n\n" + rest + "- theirs\n"})
+        self.assertEqual(self.evaluate(), self.BOTH)  # a conflict: GitHub refuses the merge
+        self.sh("reset", "-q", "--hard", "main")
+        self.review(self.commit({mc.CHANGELOG: top + "## [2.0]\n\n" + rest + "- theirs\n- a correction\n"}))
+        self.move_main()
+        self.assertEqual(self.evaluate(), self.BOTH)  # the change itself corrects a released version
+
+    def test_a_link_holds(self):
+        """A link can put a held folder in place, and its own path is not held."""
+        for path in (".claude", "docs/x"):
+            self.sh("reset", "-q", "--hard", self.base)
+            (self.origin / path).parent.mkdir(exist_ok=True)
+            (self.origin / path).symlink_to("engine")
+            self.review(self.commit({}))
+            self.assert_held(rf"{re.escape(path)} is a symbolic link or a submodule")
+        self.sh("reset", "-q", "--hard", self.base)
+        self.sh("update-index", "--add", "--cacheinfo", f"160000,{OTHER},sub")
+        self.sh("commit", "-q", "-m", "m")
+        self.review(self.sh("rev-parse", "HEAD"))
+        self.assert_held("sub is a symbolic link or a submodule")
+
+    def test_removing_a_link_is_free(self):
+        self.sh("checkout", "-q", "main")
+        (self.origin / "x").symlink_to("engine")
+        main = self.commit({})
+        self.sh("checkout", "-q", "work")
+        self.sh("reset", "-q", "--hard", main)
+        self.sh("rm", "-q", "x")
+        self.review(self.commit({}))
+        self.assertEqual(self.evaluate(), self.BOTH)
 
     def test_version_line(self):
         self.review(self.commit({"engine/Cargo.toml": 'version = "2"\n'}))
@@ -742,6 +878,25 @@ class Workflow(unittest.TestCase):
         for text in ("permissions: {}\n", "      github.ref == 'refs/heads/main'\n      && (", "persist-credentials: false\n", '        run: python3 -I scripts/merge_checks/merge_checks.py --pr "$PR" --mode "$MODE" --write\n', "run: "):
             self.assertEqual(WORKFLOW.count(text), 1, text)
         self.assertNotIn("pull_request_target", WORKFLOW)
+
+    def test_whole_blocks(self):
+        """Each line that says when the job runs, and on what. A changed or an added line fails here."""
+        def block(start, end):
+            lines = WORKFLOW.split(start, 1)[1].split(end, 1)[0].split("\n")
+            return [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
+
+        self.assertEqual(block("\non:\n", "\npermissions:"), [
+            "issue_comment:", "types: [created, edited, deleted]", "issues:", "types: [labeled, unlabeled]", "push:", "branches: [main]", "schedule:", "- cron: '3-59/10 * * * 0-6'",
+            "workflow_dispatch:", "inputs:", "pr:", "description: Pull request number. Empty means every open one", "required: false", 'default: ""', "type: string"])  # fmt: skip
+        self.assertEqual(block("\n    if: >-\n", "\n    concurrency:"), [
+            "github.ref == 'refs/heads/main'",
+            f"&& (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.user.id == {mc.OWNER_ID}))",
+            f"&& (github.event_name != 'issues' || contains(fromJSON('{json.dumps(sorted(mc.HOLD_LABELS))}'), github.event.label.name))"])  # fmt: skip
+        self.assertEqual(WORKFLOW.count("\n    if: "), 1)
+        self.assertEqual(WORKFLOW.count("uses: "), 1)
+        self.assertRegex(WORKFLOW, r"\n      - uses: actions/checkout@[0-9a-f]{40} # v")
+        self.assertEqual(block("\n        with:\n", "\n      - name:"), ["ref: main", "persist-credentials: false", "fetch-depth: 0", "filter: blob:none", "sparse-checkout: scripts/merge_checks"])
+        self.assertEqual(block("\n        env:\n", "\n        run:"), ["GH_TOKEN: ${{ github.token }}", "PR: ${{ github.event_name == 'issue_comment' && github.event.issue.number || inputs.pr }}"])
 
     def test_no_step_can_turn_main_red(self):
         steps = WORKFLOW.split("    steps:\n")[1].split("\n      - ")[1:]

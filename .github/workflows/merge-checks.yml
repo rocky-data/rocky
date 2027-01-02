@@ -20,7 +20,7 @@ on:
     types: [labeled, unlabeled]
   push:
     branches: [main]
-  # GitHub can start a timer late or skip it.
+  # GitHub skips most runs of this timer: on its first day it ran twice in 15 hours.
   schedule:
     - cron: '3-59/10 * * * 0-6'
   workflow_dispatch:
