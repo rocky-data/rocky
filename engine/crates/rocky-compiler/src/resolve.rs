@@ -502,6 +502,17 @@ impl<'a> BareReadIndex<'a> {
             .flatten()
             .copied()
     }
+
+    /// [`Self::ephemerals_like`], or none when `read` already bound to an
+    /// ephemeral model.
+    pub(crate) fn unbound_ephemerals_like(
+        &self,
+        read: &str,
+        bound: &BareBinding,
+    ) -> impl Iterator<Item = &'a str> {
+        let settled = matches!(bound, BareBinding::Model(m) if self.ephemeral.contains(m.as_str()));
+        self.ephemerals_like(read).filter(move |_| !settled)
+    }
 }
 
 /// What a bare read binds to.

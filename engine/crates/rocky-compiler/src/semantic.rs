@@ -148,7 +148,8 @@ pub struct ModelSchema {
     /// Models a read of this model may reach although [`Self::reads`] does
     /// not bind it to them (#3059): an ambiguous or unsure read, a binding
     /// dropped to break a cycle (`D013`), a name that another model writes
-    /// too, in another schema (#3385), or a qualified read that several
+    /// too, in another schema (#3385), a read in a place that derives no edge,
+    /// such as inside `PIVOT` (#3387), or a qualified read that several
     /// upstream models write. Not serialized.
     #[serde(skip)]
     pub possible_reads: HashSet<String>,
@@ -1192,13 +1193,20 @@ pub fn build_semantic_graph(
         let exact_names = project.target_dialects.matches_names_exactly(model_name);
         let mut reads: HashMap<String, ReadTarget> = HashMap::new();
         let mut possible_reads: HashSet<String> = HashSet::new();
-        // The reads that may be a `WITH` name or a table (#2696).
+        // The reads that may be a `WITH` name or a table (#2696), and those
+        // that derive no edge for the place they are in (#3387).
         let unsure = lineage_result
             .source_tables
             .iter()
             .filter(|t| t.binding == lineage::TableBinding::Unsure)
             .map(|t| &t.name)
-            .chain(lineage_result.unsure_sources.iter());
+            .chain(lineage_result.unsure_sources.iter())
+            .chain(
+                lineage_result
+                    .unlisted_sources
+                    .iter()
+                    .filter(|name| !name.contains('.')),
+            );
         // Whether a bare read spelled `read` can reach `m`'s table at all.
         let can_reach =
             |m: &str, read: &str| default_schema.as_ref().is_none_or(|d| d.spells(m, read));
@@ -1248,6 +1256,14 @@ pub fn build_semantic_graph(
             .map(|name| {
                 let binding = bare_reads.bind(name, model);
                 possible_reads.extend(others(name, &binding));
+                // The inliner looks through the quotes of `FROM "stg"`, and
+                // `bind` does not (#3387).
+                possible_reads.extend(
+                    bare_reads
+                        .unbound_ephemerals_like(name, &binding)
+                        .filter(|m| *m != model_name && can_reach(m, name))
+                        .map(str::to_string),
+                );
                 match &binding {
                     crate::resolve::BareBinding::Model(m)
                         if !reader_upstream.contains(m) && can_reach(m, name) =>
@@ -2201,6 +2217,30 @@ mod tests {
         );
         assert_eq!(graph.possible_readers("Inlined"), ["nested_ephemeral"]);
         assert!(graph.possible_readers("top").is_empty());
+    }
+
+    /// #3387: a read in a place that derives no edge is a possible one. It
+    /// still derives no edge. So is a quoted read of an ephemeral model, which
+    /// the inliner replaces. A name that is not the model's is neither.
+    #[test]
+    fn possible_readers_lists_a_read_in_a_place_that_derives_no_edge() {
+        let mut stg = make_model("stg", "SELECT 1 AS id");
+        stg.config.strategy = StrategyConfig::Ephemeral;
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            stg,
+            make_model("limited", "SELECT 1 AS id LIMIT (SELECT id FROM orders)"),
+            make_model("limited_stg", "SELECT 1 AS id LIMIT (SELECT id FROM stg)"),
+            make_model("quoted", "SELECT id FROM \"stg\""),
+            make_model("plain", "SELECT id FROM stg"),
+            make_model("schema", "SELECT 1 AS id LIMIT (SELECT id FROM raw.orders)"),
+        ];
+        let project = Project::from_models(models).unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        assert!(graph.model_schema("orders").unwrap().downstream.is_empty());
+        assert_eq!(graph.possible_readers("orders"), ["limited"]);
+        assert_eq!(graph.model_schema("stg").unwrap().downstream, ["plain"]);
+        assert_eq!(graph.possible_readers("stg"), ["limited_stg", "quoted"]);
     }
 
     /// #3061: a model's own name is its own table only when it writes a

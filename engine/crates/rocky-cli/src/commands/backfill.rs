@@ -1328,6 +1328,55 @@ mod tests {
         }
     }
 
+    /// #3387: a read in a place that derives no edge is rebuilt, and after the
+    /// model it reads. One that would close a cycle is left out of the order.
+    #[test]
+    fn closure_includes_a_reader_that_reads_in_an_unlisted_place() {
+        let target = |table: &str| {
+            format!("\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{table}\"\n")
+        };
+        let ephemeral = format!("[strategy]\ntype = \"ephemeral\"\n{}", target("orders"));
+        let plain = target("orders");
+        for (orders, mart) in [
+            (
+                &plain,
+                "SELECT * FROM orders PIVOT (SUM(id) FOR status IN (1, 2))",
+            ),
+            (&plain, "SELECT 1 AS status LIMIT (SELECT id FROM orders)"),
+            (&plain, "SELECT status FROM IDENTIFIER('orders')"),
+            (&ephemeral, "SELECT status FROM \"orders\""),
+        ] {
+            let (_dir, compiled) = compile_models(&[
+                ("orders", "SELECT 1 AS id, 2 AS status", orders),
+                ("mart", mart, &target("mart")),
+                ("leaf", "SELECT 1 AS one FROM mart", &target("leaf")),
+            ]);
+            let order = order(&compiled, "orders");
+            assert_eq!(
+                order.layers,
+                vec![vec!["orders"], vec!["mart"], vec!["leaf"]],
+                "{mart}"
+            );
+            assert!(order.skipped.is_empty(), "{mart}");
+        }
+
+        let after_mart = format!("depends_on = [\"mart\"]\n{plain}");
+        let (_dir, compiled) = compile_models(&[
+            ("orders", "SELECT 1 AS id", &after_mart),
+            (
+                "mart",
+                "SELECT 1 AS id LIMIT (SELECT id FROM orders)",
+                &target("mart"),
+            ),
+        ]);
+        let order = order(&compiled, "orders");
+        assert_eq!(order.layers, vec![vec!["mart"], vec!["orders"]]);
+        assert_eq!(
+            order.skipped,
+            vec![("mart".to_string(), "orders".to_string())]
+        );
+    }
+
     /// #3385: a bare name that two models write (`E056`) may read either, so
     /// its reader counts for both.
     #[test]
