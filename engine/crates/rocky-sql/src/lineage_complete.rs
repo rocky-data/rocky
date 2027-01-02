@@ -67,7 +67,10 @@
 use crate::dialect::ParseDialect;
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Query, SetExpr, Statement, TableFactor, Visit, Visitor};
+use sqlparser::ast::{
+    Cte, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Query,
+    SetExpr, Statement, TableFactor, ValueWithSpan, Visit, Visitor,
+};
 
 use crate::parser::parse_single_statement_with;
 use crate::with_names::{NameRules, WithNames, WithRead};
@@ -201,22 +204,29 @@ pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<Containm
     if !matches!(statement, Statement::Query(_)) {
         return None;
     }
-    let mut visitor = ReadSetVisitor {
-        rules: dialect.with_names,
-        frames: Vec::new(),
-        reads: ContainmentReads::default(),
-        unlistable: false,
-    };
+    let mut visitor = ReadSetVisitor::new(dialect.with_names, false);
     let _: ControlFlow<()> = statement.visit(&mut visitor);
-    if visitor.unlistable {
-        return None;
-    }
-    let mut reads = visitor.reads;
-    for list in [&mut reads.tables, &mut reads.unsure] {
-        list.sort();
-        list.dedup();
-    }
-    Some(reads)
+    (!visitor.unlistable).then(|| visitor.into_reads())
+}
+
+/// Every table `query` may read, as far as the SQL text shows it (#3387).
+///
+/// The walk of [`containment_read_set`], which goes on where that one gives
+/// up. It is for a count of what a change reaches: an extra read costs a
+/// review, a missing one hides a reader. So it also lists:
+///
+/// - a table name in a string: `IDENTIFIER('t')`, `TABLE('t')`,
+///   `query_table('t')`, `table_changes('t', 1)`, `FROM 't'`;
+/// - `TABLE t` as a query body, and `TABLE(t)` as a function argument;
+/// - a `WITH RECURSIVE` name that its own first branch reads. DuckDB reads the
+///   table of that name there.
+///
+/// A name that the text does not show, such as `IDENTIFIER($1)`, is not
+/// listed. The result is not a proof that the query reads nothing else.
+pub(crate) fn possible_read_set(query: &Query, rules: NameRules) -> ContainmentReads {
+    let mut visitor = ReadSetVisitor::new(rules, true);
+    let _: ControlFlow<()> = query.visit(&mut visitor);
+    visitor.into_reads()
 }
 
 /// One `Query` node on the walk: the CTE names its table factors see, and
@@ -234,13 +244,130 @@ struct ReadSetVisitor {
     frames: Vec<ReadSetFrame>,
     reads: ContainmentReads,
     unlistable: bool,
+    /// Go on past a form that cannot be listed in full
+    /// ([`possible_read_set`]).
+    keep_going: bool,
+    /// Walking the first branch of a recursive `WITH` body a second time. The
+    /// bodies nested in it are not walked twice again, so the work stays in
+    /// proportion to the nesting; a read of their own name counts as a table.
+    in_anchor: bool,
 }
 
 impl ReadSetVisitor {
+    fn new(rules: NameRules, keep_going: bool) -> Self {
+        Self {
+            rules,
+            frames: Vec::new(),
+            reads: ContainmentReads::default(),
+            unlistable: false,
+            keep_going,
+            in_anchor: false,
+        }
+    }
+
+    fn into_reads(self) -> ContainmentReads {
+        let mut reads = self.reads;
+        for list in [&mut reads.tables, &mut reads.unsure] {
+            list.sort();
+            list.dedup();
+        }
+        reads
+    }
+
     fn refuse(&mut self) -> ControlFlow<()> {
         self.unlistable = true;
-        ControlFlow::Break(())
+        if self.keep_going {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
     }
+
+    /// Record the read of the one-part name `written` as `listed`, unless it is
+    /// a `WITH` name in scope.
+    fn read_bare(&mut self, written: &str, listed: &str) {
+        let found = self
+            .frames
+            .last()
+            .map_or(WithRead::NotACte, |frame| frame.scope.get(written));
+        match found {
+            WithRead::Cte(_) | WithRead::SomeCte => {}
+            WithRead::NotACte => self.reads.tables.push(listed.to_string()),
+            WithRead::Unsure => self.reads.unsure.push(listed.to_string()),
+        }
+    }
+
+    /// Record each `TABLE t` among the set operands of `body`.
+    fn read_table_bodies(&mut self, body: &SetExpr) {
+        match body {
+            SetExpr::SetOperation { left, right, .. } => {
+                self.read_table_bodies(left);
+                self.read_table_bodies(right);
+            }
+            SetExpr::Table(table) => match (&table.schema_name, &table.table_name) {
+                (Some(schema), Some(name)) => self.reads.tables.push(format!("{schema}.{name}")),
+                (None, Some(name)) => {
+                    let name = name.to_string();
+                    self.read_bare(&name, &name);
+                }
+                (_, None) => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Record each table that `args` name, for a function that
+    /// [`names_a_table`]: in a string, or as `query_table(orders)`.
+    fn read_named(&mut self, args: &[FunctionArg]) {
+        for arg in args {
+            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(table))) = arg {
+                let table = table.to_string();
+                self.read_bare(&table, &table);
+            }
+            self.read_strings(arg);
+        }
+    }
+
+    /// Record each table that `node` names in a string. A `WITH` name there is
+    /// recorded too: only some warehouses look one up.
+    fn read_strings<T: Visit>(&mut self, node: &T) {
+        struct Strings<'a>(&'a mut Vec<String>);
+        impl Visitor for Strings<'_> {
+            type Break = ();
+            fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<()> {
+                self.0.extend(value.clone().into_string());
+                ControlFlow::Continue(())
+            }
+        }
+        let _ = node.visit(&mut Strings(&mut self.reads.tables));
+    }
+
+    /// Walk what the recursive `WITH` body `cte` reads before its name is
+    /// bound: the first branch of its set operation, or all of it.
+    /// `outside` is what the body sees besides its own name.
+    fn read_anchor(&mut self, cte: &Cte, outside: &WithNames<()>) {
+        let mut anchor = cte.query.as_ref().clone();
+        if let SetExpr::SetOperation { left, .. } = anchor.body.as_ref() {
+            anchor.body = left.clone();
+        }
+        let mut visitor = Self::new(self.rules, true);
+        visitor.in_anchor = true;
+        visitor.frames.push(ReadSetFrame {
+            scope: outside.clone(),
+            cte_scopes: Vec::new(),
+        });
+        let _: ControlFlow<()> = anchor.visit(&mut visitor);
+        self.reads.tables.extend(visitor.reads.tables);
+        self.reads.unsure.extend(visitor.reads.unsure);
+    }
+}
+
+/// Whether a table function named `name` reads the table that its argument
+/// names.
+fn names_a_table(name: &Ident) -> bool {
+    ["identifier", "query_table", "table_changes"]
+        .iter()
+        .any(|function| name.value.eq_ignore_ascii_case(function))
 }
 
 /// Whether a query body, through its set operations, holds only forms the
@@ -259,8 +386,8 @@ impl Visitor for ReadSetVisitor {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        if !body_is_listable(&query.body) {
-            return self.refuse();
+        if !body_is_listable(&query.body) && self.refuse().is_break() {
+            return ControlFlow::Break(());
         }
         // The names this query sees from outside: a CTE body of the parent
         // sees the parent's earlier CTEs; anything else under the parent
@@ -279,18 +406,28 @@ impl Visitor for ReadSetVisitor {
         if let Some(with) = &query.with {
             // A recursive body's own name binds to the CTE or to the table
             // depending on the warehouse and the branch: fail closed.
-            if with.recursive {
-                return self.refuse();
+            if with.recursive && self.refuse().is_break() {
+                return ControlFlow::Break(());
             }
             let mut declared = outer;
             for cte in &with.cte_tables {
-                let seen = declared.clone();
+                let mut seen = declared.clone();
+                if with.recursive {
+                    // Inside an anchor the name is left unbound instead: its
+                    // own anchor may read the table, and a second walk at
+                    // each level would multiply.
+                    if !self.in_anchor {
+                        self.read_anchor(cte, &seen);
+                        seen.insert(&cte.alias.name, ());
+                    }
+                }
                 cte_scopes.push((std::ptr::from_ref(cte.query.as_ref()), seen));
                 declared.insert(&cte.alias.name, ());
             }
             scope = declared;
         }
         self.frames.push(ReadSetFrame { scope, cte_scopes });
+        self.read_table_bodies(&query.body);
         ControlFlow::Continue(())
     }
 
@@ -299,40 +436,82 @@ impl Visitor for ReadSetVisitor {
         ControlFlow::Continue(())
     }
 
+    /// `my_function(TABLE(orders))` passes a table as an argument (Databricks).
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.keep_going
+            && let Expr::Function(function) = expr
+            && function.name.to_string().eq_ignore_ascii_case("table")
+            && let FunctionArguments::List(list) = &function.args
+            && let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(table)))] =
+                list.args.as_slice()
+        {
+            let table = table.to_string();
+            self.read_bare(&table, &table);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<()> {
         match table_factor {
             TableFactor::Table {
                 name, args: None, ..
             } => {
-                let mut parts = Vec::with_capacity(name.0.len());
                 for part in &name.0 {
-                    let Some(ident) = part.as_ident() else {
-                        return self.refuse();
+                    let listable = match part {
+                        // A single-quoted name (`FROM 'bad'`) is a table read
+                        // in DuckDB, but its quotes do not fold like an
+                        // identifier's: fail closed.
+                        ObjectNamePart::Identifier(ident) => ident.quote_style != Some('\''),
+                        ObjectNamePart::Function(function) => {
+                            if name.0.len() == 1 && names_a_table(&function.name) {
+                                self.read_named(&function.args);
+                            }
+                            return self.refuse();
+                        }
                     };
-                    // A single-quoted name (`FROM 'bad'`) is a table read in
-                    // DuckDB, but its quotes do not fold like an identifier's:
-                    // fail closed.
-                    if ident.quote_style == Some('\'') {
-                        return self.refuse();
+                    if !listable && self.refuse().is_break() {
+                        return ControlFlow::Break(());
                     }
-                    parts.push(ident);
                 }
                 let written = name.to_string();
-                let read = match (parts.as_slice(), self.frames.last()) {
-                    ([_], Some(frame)) => match frame.scope.get(&written) {
-                        WithRead::Cte(_) | WithRead::SomeCte => None,
-                        WithRead::NotACte => Some(&mut self.reads.tables),
-                        WithRead::Unsure => Some(&mut self.reads.unsure),
-                    },
-                    _ => Some(&mut self.reads.tables),
-                };
-                if let Some(list) = read {
-                    list.push(written);
+                match name.0.as_slice() {
+                    [ObjectNamePart::Identifier(ident)] if ident.quote_style == Some('\'') => {
+                        self.read_bare(&written, &ident.value);
+                    }
+                    [_] => self.read_bare(&written, &written),
+                    _ => self.reads.tables.push(written),
                 }
                 ControlFlow::Continue(())
             }
             TableFactor::Derived { .. } | TableFactor::NestedJoin { .. } => {
                 ControlFlow::Continue(())
+            }
+            TableFactor::Table {
+                name,
+                args: Some(args),
+                ..
+            } => {
+                if let [ObjectNamePart::Identifier(function)] = name.0.as_slice()
+                    && names_a_table(function)
+                {
+                    self.read_named(&args.args);
+                }
+                self.refuse()
+            }
+            TableFactor::TableFunction { expr, .. } => {
+                match expr {
+                    Expr::Value(_) => self.read_strings(expr),
+                    Expr::Function(function) => {
+                        if let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice()
+                            && names_a_table(name)
+                            && let FunctionArguments::List(list) = &function.args
+                        {
+                            self.read_named(&list.args);
+                        }
+                    }
+                    _ => {}
+                }
+                self.refuse()
             }
             _ => self.refuse(),
         }
@@ -751,5 +930,84 @@ mod tests {
             ),
             ContainmentReads::default()
         );
+    }
+
+    /// #3387: each of the first queries reads `orders`, most in a form that
+    /// `containment_read_set` refuses. A `WITH` name is never a read.
+    #[test]
+    fn possible_read_set_lists_a_read_in_every_place() {
+        let reads = |sql: &str| {
+            let dialect = ParseDialect::UNTARGETED;
+            let Statement::Query(query) = parse_single_statement_with(sql, dialect).unwrap() else {
+                panic!("{sql}");
+            };
+            possible_read_set(&query, dialect.with_names).tables
+        };
+        for sql in [
+            "SELECT * FROM orders PIVOT (SUM(a) FOR m IN ('x'))",
+            "SELECT * FROM orders UNPIVOT (a FOR m IN (x, y))",
+            "SELECT * FROM (SELECT * FROM orders) PIVOT (SUM(a) FOR m IN ('x'))",
+            "SELECT 1 LIMIT (SELECT a FROM orders)",
+            "SELECT 1 LIMIT 1 OFFSET (SELECT a FROM orders)",
+            "VALUES ((SELECT a FROM orders))",
+            "WITH x AS (TABLE orders) SELECT * FROM x",
+            "WITH RECURSIVE x(a) AS (VALUES (0) UNION ALL SELECT a FROM orders) SELECT * FROM x",
+            "SELECT * FROM TABLE(FLATTEN(input => (SELECT a FROM orders)))",
+            "SELECT * FROM TABLE(my_function(TABLE(orders)))",
+            "SELECT * FROM TABLE(IDENTIFIER('orders'))",
+            "SELECT * FROM TABLE('orders')",
+            "SELECT * FROM IDENTIFIER('orders')",
+            "SELECT * FROM query_table('orders')",
+            "SELECT * FROM query_table(orders)",
+            "SELECT * FROM table_changes('orders', 1)",
+            "SELECT * FROM 'orders'",
+            // DuckDB reads the table in the first branch, or in a body that
+            // does not repeat itself.
+            "WITH RECURSIVE orders AS (SELECT a FROM orders UNION ALL \
+             SELECT a + 1 FROM orders WHERE a < 3) SELECT * FROM orders",
+            "WITH RECURSIVE orders AS (SELECT a FROM orders) SELECT * FROM orders",
+            "WITH RECURSIVE orders AS (WITH RECURSIVE orders AS (SELECT a FROM orders \
+             UNION ALL SELECT a + 1 FROM orders WHERE a < 3) SELECT a FROM orders \
+             UNION ALL SELECT a FROM orders WHERE false) SELECT * FROM orders",
+        ] {
+            assert!(
+                reads(sql).contains(&"orders".to_string()),
+                "{sql}: {:?}",
+                reads(sql)
+            );
+        }
+        for sql in [
+            "WITH orders AS (SELECT 1 AS a) SELECT * FROM orders PIVOT (SUM(a) FOR a IN (1))",
+            "WITH orders AS (SELECT 1 AS a) SELECT 1 LIMIT (SELECT a FROM orders)",
+            "WITH orders AS (SELECT 1 AS a) SELECT * FROM 'orders'",
+            "WITH RECURSIVE orders AS (SELECT 1 AS a UNION ALL \
+             SELECT a + 1 FROM orders WHERE a < 3) SELECT * FROM orders",
+            // A string that is not the name of a table to read.
+            "SELECT * FROM TABLE(FLATTEN(input => PARSE_JSON('{}'), path => 'orders'))",
+            "SELECT * FROM TABLE(FLATTEN(input => (SELECT a FROM t WHERE kind = 'orders')))",
+        ] {
+            assert!(
+                !reads(sql).contains(&"orders".to_string()),
+                "{sql}: {:?}",
+                reads(sql)
+            );
+        }
+    }
+
+    /// #3387: a recursive body is walked twice, and one nested in it is not
+    /// walked twice again. Otherwise 24 levels are 16 million walks.
+    #[test]
+    fn nested_recursive_bodies_do_not_multiply_the_walk() {
+        let mut sql = "SELECT a FROM orders".to_string();
+        for level in 0..24 {
+            sql = format!("WITH RECURSIVE c{level} AS ({sql}) SELECT a FROM c{level}");
+        }
+        let statement = parse_single_statement_with(&sql, ParseDialect::UNTARGETED);
+        // Deep enough to matter, and still inside the parser's own limit.
+        let Ok(Statement::Query(query)) = statement else {
+            panic!("the query must parse");
+        };
+        let reads = possible_read_set(&query, NameRules::IGNORE_CASE);
+        assert_eq!(reads.tables, ["orders"]);
     }
 }
