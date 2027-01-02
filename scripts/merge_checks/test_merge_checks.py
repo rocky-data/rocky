@@ -176,9 +176,12 @@ class Records(unittest.TestCase):
     def test_a_slip_in_the_form_never_ends_a_block(self):
         good = record("BLOCK")
         for text in (good + " ", good + "\nIt crashes.", "**Verdict: BLOCK**\nHead `" + HEAD + "`", "## " + good, "Note.\n\n" + good, "  " + good, good.replace("\u00b7", "-"), good.replace(" \u00b7 ruling: none", ""),
-                     good.replace("Verdict: BLOCK", "verdict: blocked"), record("BLOCK with nits"), record("BLOCK", head=HEAD.upper()), good.replace("Head ", "Head: "), "```\n" + good + "\n```", "- " + good):  # fmt: skip
+                     good.replace("Verdict: BLOCK", "verdict: blocked"), record("BLOCK with nits"), record("BLOCK", head=HEAD.upper()), good.replace("Head ", "Head: "), "```\n" + good + "\n```", "- " + good,
+                     "Verdict BLOCK\nHead " + HEAD, "**Verdict** BLOCK\n\nHead `" + HEAD + "`", good + f"\n\nFixed in {OTHER}."):  # fmt: skip
             with self.subTest(text=text):
                 self.assertEqual(mc.read_records([comment(text), comment(record(), 2)])["blocked"], [HEAD])
+        # Another form can name a base first, so each commit counts.
+        self.assertEqual(mc.read_records([comment(f"Verdict: BLOCK\nBase {OTHER}\nHead {HEAD}")])["blocked"], [HEAD, OTHER])
         for text in (record("BLOCK", head=HEAD[:12]), "Verdict: BLOCK", record("BLOCK", head=HEAD + "a")):
             self.assertEqual(mc.read_records([comment(text), comment(record(), 2)])["blocked"], [None], text)
 

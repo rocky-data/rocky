@@ -90,23 +90,24 @@ def parse_record(body):
     """One comment as {word, sha, ruling, blocks, blocked}, or None for an ordinary comment.
 
     `word` is CLEAN, BLOCK or None. None is an unclear record: a verdict in another form, or a second verdict beside
-    a proper one. It counts as the newest record, so the check waits. `blocks` is True when the first verdict line says BLOCK, in any
-    form: a slip in the form, or a second verdict later, never ends a BLOCK. `blocked` is the commit that it names, or
-    None. `ruling` is True when the comment names a kind,
-    in any form: a record in an older form still holds the pull request.
+    a proper one. It counts as the newest record, so the check waits. `blocks` is True when the first verdict line says
+    BLOCK, in any form: a slip in the form, or a second verdict later, never ends a BLOCK. `blocked` holds the commit
+    that a proper BLOCK names, and every full SHA of another one: a base can stand before the head there, and a commit
+    of main never matches. `ruling` is True when the comment names a kind, in any form: a record in an older form still
+    holds the pull request.
     """
     body = (body or "").replace("\r\n", "\n")
     match = RECORD.match(body)
     ruling = bool(NAMED_KIND.search(body))
     lines = [MARKUP.sub("", line) for line in body.split("\n")]
     first = next((line for line in lines if VERDICT_LINE.match(line) and not line.lstrip().startswith(">")), "")
-    blocks, named = bool(LOOSE_BLOCK.match(first)), ANY_SHA.search(body)
-    block = {"blocks": blocks, "blocked": named[0].lower() if blocks and named else None}
+    blocks = bool(LOOSE_BLOCK.match(first))
+    block = {"blocks": blocks, "blocked": ({match[3]} if match else {sha.lower() for sha in ANY_SHA.findall(body)}) if blocks else set()}
     if match:
         # Quoted lines are the words of another text. A line in a code block or an HTML comment counts.
         second = any(VERDICT_LINE.match(line) or SECOND_VERDICT.search(line) for line in lines[1:] if not line.lstrip().startswith(">"))
         return {"word": None if second else match[1][:5], "sha": match[3], "ruling": ruling, **block}
-    if ruling or VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
+    if ruling or blocks or VERDICT_LIKE.search(body) or any(map(RULING_LINE.match, lines)):
         return {"word": None, "sha": None, "ruling": ruling, **block}
     return None
 
@@ -121,7 +122,7 @@ def read_records(comments):
     # Two in the same second: the stricter one counts.
     _, last = max(records, key=lambda r: (r[0], ["CLEAN", None, "BLOCK"].index(r[1]["word"])), default=(None, {"word": None, "sha": None}))
     return {"word": last["word"], "sha": last["sha"], "ruling": any(record["ruling"] for _, record in records),
-            "blocked": sorted({record["blocked"] for _, record in records if record["blocks"]}, key=str)}  # fmt: skip
+            "blocked": sorted({sha for _, record in records if record["blocks"] for sha in record["blocked"] or {None}}, key=str)}  # fmt: skip
 
 
 def keeps_lines(before, after):
